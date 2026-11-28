@@ -1,0 +1,424 @@
+"""Context Manager & 6-layer prompt assembler (L0-L5) with token budgeting (ADR D5, D6, D7).
+
+Assembles:
+- L0-L3: static cached prompt layers from `veriagent/prompts/`.
+- L4: dynamic native tool schemas sourced from `IToolCatalog.list_tools(phase)` + 2 core meta-tools.
+- L5: phase-aware, budget-bounded `AuditContext` including cross-session prior findings.
+"""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from veriagent.core.interfaces import IToolCatalog
+from veriagent.memory.project_store import ProjectStore
+from veriagent.schemas import (
+    AuditContext,
+    AuditPhase,
+    ContextRequest,
+    ContextUpdateRequest,
+    ContextUpdateResult,
+    ContractContext,
+    HypothesisStatus,
+    ToolCapability,
+    ToolSpec,
+)
+
+DEFAULT_CONTEXT_TOKEN_BUDGET = 36_000
+MIN_RECOMMENDED_TOKEN_BUDGET = 30_000
+MAX_RECOMMENDED_TOKEN_BUDGET = 40_000
+
+_STATIC_LAYER_FILES: tuple[tuple[str, str], ...] = (
+    ("L0", "l0_role_rules.md"),
+    ("L1", "l1_methodology.md"),
+    ("L2", "l2_checklists.md"),
+    ("L3", "l3_evidence_triage.md"),
+)
+
+# ONLY two internal core meta-tools are permitted outside MCP (ADR D5)
+CORE_META_TOOLS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "propose_hypotheses",
+        "description": (
+            "Propose new vulnerability hypotheses grounded in observed context; "
+            "the system assigns hypothesis_id values."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "hypotheses": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "vulnerability_type": {"type": "string"},
+                            "target_location": {
+                                "type": "object",
+                                "properties": {
+                                    "file": {"type": "string"},
+                                    "contract": {"type": "string"},
+                                    "function": {"type": "string"},
+                                    "line_start": {"type": "integer"},
+                                    "line_end": {"type": "integer"},
+                                },
+                                "required": ["file"],
+                            },
+                            "trigger_condition": {"type": "string"},
+                            "rationale": {"type": "string"},
+                        },
+                        "required": [
+                            "vulnerability_type",
+                            "target_location",
+                            "trigger_condition",
+                        ],
+                    },
+                }
+            },
+            "required": ["hypotheses"],
+        },
+        "meta": {"internal": True},
+    },
+    {
+        "name": "request_phase_transition",
+        "description": (
+            "Signal readiness to transition to the next audit phase; "
+            "code phase gates make the final decision."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "target_phase": {
+                    "type": "string",
+                    "enum": [p.value for p in AuditPhase],
+                },
+                "rationale": {"type": "string"},
+            },
+            "required": ["target_phase", "rationale"],
+        },
+        "meta": {"internal": True},
+    },
+)
+
+
+def estimate_tokens(text: str) -> int:
+    """Deterministic ~4 chars/token estimator for budget enforcement."""
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
+def normalize_tool_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Normalize MCP JSON Schema into a portable provider-compatible function schema."""
+    normalized = copy.deepcopy(schema) if schema else {}
+    normalized.pop("$schema", None)
+    if "$defs" in normalized:
+        serialized = str(normalized.get("properties", {}))
+        if "$defs" not in serialized and "#/$defs" not in serialized:
+            normalized.pop("$defs", None)
+    normalized.setdefault("type", "object")
+    normalized.setdefault("properties", {})
+    return normalized
+
+
+class AssembledPrompt(BaseModel):
+    static_system_prompt: str
+    tools: list[dict[str, Any]] = Field(default_factory=list)
+    dynamic_context_message: str
+    estimated_context_tokens: int = Field(default=0, ge=0)
+    estimated_total_tokens: int = Field(default=0, ge=0)
+
+
+class ContextManager:
+    """Phase-aware context builder, prompt assembler (L0-L5), and token budget manager."""
+
+    def __init__(
+        self,
+        catalog: IToolCatalog,
+        store: ProjectStore,
+        project_id: str,
+        *,
+        prompts_dir: Path | None = None,
+        max_context_tokens: int = DEFAULT_CONTEXT_TOKEN_BUDGET,
+        contract_context: ContractContext | None = None,
+    ) -> None:
+        if max_context_tokens < 256:
+            raise ValueError("max_context_tokens must be >= 256")
+        self._catalog = catalog
+        self._store = store
+        self._project_id = project_id
+        self._prompts_dir = (
+            prompts_dir
+            if prompts_dir is not None
+            else Path(__file__).resolve().parents[1] / "prompts"
+        )
+        self._max_context_tokens = max_context_tokens
+        self._contract_context = contract_context
+        self._history: dict[str, list[dict[str, Any]]] = {}
+
+    def set_contract_context(self, contract_context: ContractContext) -> None:
+        self._contract_context = contract_context
+
+    def load_static_layers(self) -> dict[str, str]:
+        layers: dict[str, str] = {}
+        for key, filename in _STATIC_LAYER_FILES:
+            path = self._prompts_dir / filename
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing static prompt layer {key}: {path}")
+            layers[key] = path.read_text(encoding="utf-8").strip()
+        return layers
+
+    async def build_native_tool_schemas(
+        self,
+        phase: AuditPhase,
+        *,
+        available_tools: list[ToolSpec] | None = None,
+        allowed_meta_tools: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Generate Layer L4 tool schemas dynamically from MCP `tools/list` + meta-tools."""
+        specs = (
+            list(available_tools)
+            if available_tools is not None
+            else await self._catalog.list_tools(phase=phase)
+        )
+        if phase == AuditPhase.VERIFY:
+            specs = [s for s in specs if s.meta.capability != ToolCapability.STATIC]
+
+        schemas: list[dict[str, Any]] = []
+        for spec in specs:
+            schemas.append(
+                {
+                    "name": spec.full_name,
+                    "description": spec.description,
+                    "input_schema": normalize_tool_schema(spec.input_schema),
+                    "annotations": {
+                        "readOnlyHint": spec.read_only_hint,
+                        "destructiveHint": spec.destructive_hint,
+                    },
+                    "meta": spec.meta.model_dump(mode="json"),
+                }
+            )
+        for meta_tool in CORE_META_TOOLS:
+            if allowed_meta_tools is not None and str(meta_tool["name"]) not in allowed_meta_tools:
+                continue
+            schemas.append(copy.deepcopy(meta_tool))
+        return schemas
+
+    async def get_context(self, request: ContextRequest) -> AuditContext:
+        active_hyps = self._store.list_hypotheses(
+            self._project_id,
+            statuses={
+                HypothesisStatus.OPEN,
+                HypothesisStatus.IN_PROGRESS,
+                HypothesisStatus.STALE,
+            },
+        )
+        if request.focus_targets:
+            focus_set = set(request.focus_targets)
+            focused = [
+                h
+                for h in active_hyps
+                if h.hypothesis_id in focus_set
+                or h.target_location.file in focus_set
+                or (h.target_location.contract and h.target_location.contract in focus_set)
+                or (h.target_location.function and h.target_location.function in focus_set)
+            ]
+            if focused:
+                active_hyps = focused
+
+        prior_findings = self._store.get_prior_findings_summary(self._project_id)
+        all_findings = self._store.list_findings(self._project_id)
+        confirmed = [f for f in all_findings if f.status == HypothesisStatus.CONFIRMED]
+
+        evidence_summary: list[dict[str, Any]] = []
+        for hyp in active_hyps[: request.max_items]:
+            for ev in self._store.list_evidence_for_hypothesis(hyp.hypothesis_id):
+                evidence_summary.append(
+                    {
+                        "evidence_id": ev.evidence_id,
+                        "hypothesis_id": hyp.hypothesis_id,
+                        "type": ev.evidence_type.value,
+                        "source_tool": ev.source_tool,
+                        "file": ev.location.file,
+                        "function": ev.location.function,
+                    }
+                )
+
+        history: list[dict[str, Any]] = []
+        if request.include_history:
+            raw_hist = self._history.get(request.audit_id, [])
+            windowed = raw_hist[-request.max_items :]
+            keep_recent_from = max(0, len(windowed) - 5)
+            for idx, entry in enumerate(windowed):
+                is_recent = idx >= keep_recent_from
+                out_data = entry.get("output_data")
+                has_findings = isinstance(out_data, dict) and bool(
+                    out_data.get("findings") or out_data.get("detectors")
+                )
+                if is_recent or has_findings:
+                    history.append(dict(entry))
+                else:
+                    history.append(
+                        {
+                            "step_id": entry.get("step_id"),
+                            "tool_name": entry.get("tool_name"),
+                            "status": entry.get("status"),
+                            "summary": str(entry.get("summary", ""))[:160],
+                        }
+                    )
+
+        ctx_copy = self._contract_context.model_copy(deep=True) if self._contract_context else None
+        if (
+            ctx_copy is not None
+            and request.current_phase in {AuditPhase.SCOPING, AuditPhase.RECON}
+            and len(ctx_copy.code_snippets) > 0
+        ):
+            # In SCOPING/RECON prioritize structural Repo Map over raw snippet bodies
+            ctx_copy.code_snippets = {}
+
+        audit_ctx = AuditContext(
+            audit_id=request.audit_id,
+            current_phase=request.current_phase,
+            contract_context=ctx_copy,
+            execution_history=history,
+            active_hypotheses=active_hyps,
+            evidence_summary=evidence_summary,
+            prior_findings_summary=prior_findings,
+            confirmed_findings=confirmed,
+        )
+        return self._fit_to_token_budget(audit_ctx)
+
+    def _fit_to_token_budget(self, audit_ctx: AuditContext) -> AuditContext:
+        """Deterministically compress AuditContext to stay within max_context_tokens."""
+
+        def _measure() -> int:
+            return estimate_tokens(audit_ctx.model_dump_json())
+
+        tokens = _measure()
+
+        # 1. Drop oldest execution_history entries first (keep at least the newest entry)
+        while tokens > self._max_context_tokens and len(audit_ctx.execution_history) > 1:
+            audit_ctx.execution_history.pop(0)
+            tokens = _measure()
+
+        # 2. Drop code snippets from contract_context if still over budget
+        if tokens > self._max_context_tokens and audit_ctx.contract_context is not None:
+            snippets = audit_ctx.contract_context.code_snippets
+            while tokens > self._max_context_tokens and snippets:
+                first_key = next(iter(snippets))
+                snippets.pop(first_key)
+                tokens = _measure()
+            while tokens > self._max_context_tokens and audit_ctx.contract_context.external_calls:
+                audit_ctx.contract_context.external_calls.pop()
+                tokens = _measure()
+
+        # 3. Trim auxiliary summaries while preserving active_hypotheses
+        while tokens > self._max_context_tokens and audit_ctx.evidence_summary:
+            audit_ctx.evidence_summary.pop(0)
+            tokens = _measure()
+
+        while tokens > self._max_context_tokens and audit_ctx.prior_findings_summary:
+            audit_ctx.prior_findings_summary.pop(0)
+            tokens = _measure()
+
+        while tokens > self._max_context_tokens and audit_ctx.confirmed_findings:
+            audit_ctx.confirmed_findings.pop(0)
+            tokens = _measure()
+
+        while tokens > self._max_context_tokens and audit_ctx.execution_history:
+            audit_ctx.execution_history.pop(0)
+            tokens = _measure()
+
+        audit_ctx.estimated_tokens = tokens
+        return audit_ctx
+
+    async def update_context(self, request: ContextUpdateRequest) -> ContextUpdateResult:
+        for hyp in request.new_hypotheses:
+            self._store.save_hypothesis(self._project_id, request.audit_id, hyp)
+
+        res = request.execution_result
+        hyp_ids = (
+            [res.tool_run.hypothesis_id]
+            if res.tool_run is not None and res.tool_run.hypothesis_id
+            else []
+        )
+        for ev in res.evidence:
+            self._store.save_evidence(
+                self._project_id,
+                request.audit_id,
+                ev,
+                hypothesis_ids=hyp_ids,
+            )
+
+        summary = res.tool_run.summary if res.tool_run is not None else ""
+        if res.error is not None:
+            summary = f"{res.error.error_code}: {res.error.message}"
+        elif res.output is not None and not summary:
+            summary = str(res.output.data)[:400]
+
+        self._history.setdefault(request.audit_id, []).append(
+            {
+                "step_id": request.step_id,
+                "execution_id": res.execution_id,
+                "tool_name": res.tool_name,
+                "status": res.status.value,
+                "summary": summary,
+                "output_data": res.output.data if res.output else {},
+            }
+        )
+        return ContextUpdateResult(
+            audit_id=request.audit_id,
+            updated_step_id=request.step_id,
+            success=True,
+        )
+
+    async def build_prompt_layers(
+        self,
+        request: ContextRequest,
+        *,
+        execution_feedback: str | None = None,
+        user_instruction: str | None = None,
+        available_tools: list[ToolSpec] | None = None,
+        allowed_meta_tools: set[str] | None = None,
+    ) -> AssembledPrompt:
+        layers = self.load_static_layers()
+        static_system = "\n\n---\n\n".join(layers[k] for k in ("L0", "L1", "L2", "L3"))
+        tools = await self.build_native_tool_schemas(
+            request.current_phase,
+            available_tools=available_tools,
+            allowed_meta_tools=allowed_meta_tools,
+        )
+
+        # Reserve budget for feedback & user instruction when fitting Layer L5 AuditContext
+        overhead_parts: list[str] = []
+        if execution_feedback:
+            overhead_parts.append(f"## Execution Feedback\n{execution_feedback}")
+        if user_instruction:
+            overhead_parts.append(f"## User Instruction\n{user_instruction}")
+        overhead_text = "\n\n".join(overhead_parts)
+        overhead_tokens = estimate_tokens(overhead_text)
+
+        saved_budget = self._max_context_tokens
+        if overhead_tokens > 0 and self._max_context_tokens > overhead_tokens + 256:
+            self._max_context_tokens = self._max_context_tokens - overhead_tokens
+        try:
+            audit_ctx = await self.get_context(request)
+        finally:
+            self._max_context_tokens = saved_budget
+
+        ctx_block = f"## Layer L5 — AuditContext\n{audit_ctx.model_dump_json()}"
+        dynamic_message = f"{ctx_block}\n\n{overhead_text}" if overhead_text else ctx_block
+
+        ctx_tokens = estimate_tokens(dynamic_message)
+        total_tokens = estimate_tokens(static_system) + estimate_tokens(str(tools)) + ctx_tokens
+
+        return AssembledPrompt(
+            static_system_prompt=static_system,
+            tools=tools,
+            dynamic_context_message=dynamic_message,
+            estimated_context_tokens=ctx_tokens,
+            estimated_total_tokens=total_tokens,
+        )

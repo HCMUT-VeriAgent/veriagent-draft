@@ -1,0 +1,590 @@
+"""End-to-end AgentLoop integration tests (SCOPING -> REPORT & BudgetConfig, ADR D2-D7)."""
+
+from pathlib import Path
+from typing import Any
+
+from veriagent.cli.policies import AutonomousPolicy
+from veriagent.core.agent_loop import AgentLoop
+from veriagent.core.context_manager import ContextManager
+from veriagent.core.coverage_gate import CoverageGate
+from veriagent.core.orchestrator import Orchestrator
+from veriagent.core.planner import Planner
+from veriagent.core.verdict_engine import VerdictEngine
+from veriagent.memory.project_store import ProjectStore
+from veriagent.memory.trace_logger import TraceLogger
+from veriagent.schemas import (
+    AuditPhase,
+    AuditTaskRequest,
+    BudgetConfig,
+    CodeLocation,
+    ExecutionResult,
+    HypothesisStatus,
+    OperationMode,
+    SessionStatus,
+    Severity,
+    ToolCapability,
+    ToolMeta,
+    ToolOutput,
+    ToolRun,
+    ToolRunStatus,
+    ToolSpec,
+    VerificationLevel,
+)
+
+
+class _ScriptedMcpHub:
+    def __init__(self, specs: list[ToolSpec]) -> None:
+        self._specs = {s.full_name: s for s in specs}
+        self.calls: list[str] = []
+
+    async def list_tools(self, phase: AuditPhase | None = None) -> list[ToolSpec]:
+        if phase is None:
+            return list(self._specs.values())
+        return [s for s in self._specs.values() if phase in s.meta.phases]
+
+    async def get_tool(self, full_name: str) -> ToolSpec | None:
+        return self._specs.get(full_name)
+
+    async def initialize_server(self, server_name: str) -> str:
+        return "0.1.0"
+
+    async def read_resource(self, server_name: str, uri: str) -> str:
+        return "{}"
+
+    async def close_all(self) -> None:
+        return None
+
+    async def call_tool(
+        self,
+        full_name: str,
+        arguments: dict[str, Any],
+        *,
+        hypothesis_id: str | None = None,
+        workspace_epoch: int = 0,
+        timeout_override_s: float | None = None,
+    ) -> ExecutionResult:
+        self.calls.append(full_name)
+        srv, tool = full_name.split(".", 1)
+        spec = self._specs[full_name]
+
+        if spec.meta.capability == ToolCapability.ONCHAIN:
+            run = ToolRun(
+                server=srv,
+                tool=tool,
+                tool_version="0.1.0",
+                args_hash="h",
+                workspace_epoch=workspace_epoch,
+                hypothesis_id=hypothesis_id,
+                status=ToolRunStatus.NOT_APPLICABLE,
+                not_applicable_reason="No OnchainTarget configured",
+                summary="Not applicable",
+            )
+            return ExecutionResult(
+                execution_id=f"EXE-{len(self.calls)}",
+                step_id="STP-1",
+                tool_name=full_name,
+                status=ToolRunStatus.NOT_APPLICABLE,
+                tool_run=run,
+                output=ToolOutput(data={"status": "not_applicable"}),
+            )
+
+        payload: dict[str, Any] = {"status": "ok"}
+        if spec.meta.capability == ToolCapability.STRUCTURE:
+            payload["reachable_from_public"] = True
+        elif spec.meta.capability == ToolCapability.STATIC:
+            payload["findings"] = [{"detector": "reentrancy", "line": 15}]
+            payload["line_verified"] = True
+        elif spec.meta.capability == ToolCapability.DYNAMIC:
+            payload["passed"] = True
+            payload["poc_lint_passed"] = True
+
+        loc = CodeLocation(file=str(arguments.get("file", "src/Vault.sol")), function="withdraw")
+        run = ToolRun(
+            server=srv,
+            tool=tool,
+            tool_version="0.1.0",
+            args_hash="h",
+            workspace_epoch=workspace_epoch,
+            hypothesis_id=hypothesis_id,
+            target_location=loc,
+            status=ToolRunStatus.OK,
+            summary=f"ok:{full_name}",
+        )
+        return ExecutionResult(
+            execution_id=f"EXE-{len(self.calls)}",
+            step_id="STP-1",
+            tool_name=full_name,
+            status=ToolRunStatus.OK,
+            tool_run=run,
+            output=ToolOutput(data=payload),
+        )
+
+
+class _E2EReasoning:
+    """Drives SCOPING -> RECON (with premature exit probe) -> HYPOTHESIS -> VERIFY -> REPORT."""
+
+    def __init__(self) -> None:
+        self.turn = 0
+        self.feedbacks: list[str] = []
+
+    async def generate_with_tools(
+        self,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        self.turn += 1
+        user_msg = str(messages[0]["content"])
+        self.feedbacks.append(user_msg)
+        usage = {"input_tokens": 200, "output_tokens": 50, "total_tokens": 250, "cost_usd": 0.005}
+
+        # Turn 1: SCOPING -> list scope and transition to RECON
+        if "Current Phase: SCOPING" in user_msg:
+            return {
+                "text": "Scoping project",
+                "tool_calls": [
+                    {"id": "1", "name": "alpha.scope", "arguments": {"file": "src/Vault.sol"}},
+                    {
+                        "id": "2",
+                        "name": "request_phase_transition",
+                        "arguments": {"target_phase": "RECON", "rationale": "done"},
+                    },
+                ],
+                "usage": usage,
+            }
+
+        # Turn 2: RECON -> run ONLY alpha.map and prematurely request transition (MUST BE BLOCKED!)
+        if (
+            "Current Phase: RECON" in user_msg
+            and "remaining required tools: beta.scan" not in user_msg
+        ):
+            return {
+                "text": "Try exiting RECON early",
+                "tool_calls": [
+                    {"id": "3", "name": "alpha.map", "arguments": {"file": "src/Vault.sol"}},
+                    {
+                        "id": "4",
+                        "name": "request_phase_transition",
+                        "arguments": {"target_phase": "HYPOTHESIS", "rationale": "early"},
+                    },
+                ],
+                "usage": usage,
+            }
+
+        # Turn 3: RECON -> run remaining beta.scan and transition
+        if "Current Phase: RECON" in user_msg:
+            return {
+                "text": "Completing RECON",
+                "tool_calls": [
+                    {"id": "5", "name": "beta.scan", "arguments": {"file": "src/Vault.sol"}},
+                    {
+                        "id": "6",
+                        "name": "request_phase_transition",
+                        "arguments": {"target_phase": "HYPOTHESIS", "rationale": "all recon done"},
+                    },
+                ],
+                "usage": usage,
+            }
+
+        # Turn 4: HYPOTHESIS -> propose 1 vulnerability hypothesis
+        if "Current Phase: HYPOTHESIS" in user_msg:
+            return {
+                "text": "Proposing reentrancy hypothesis",
+                "tool_calls": [
+                    {
+                        "id": "7",
+                        "name": "propose_hypotheses",
+                        "arguments": {
+                            "hypotheses": [
+                                {
+                                    "vulnerability_type": "REENTRANCY",
+                                    "target_location": {
+                                        "file": "src/Vault.sol",
+                                        "contract": "Vault",
+                                        "function": "withdraw",
+                                    },
+                                    "trigger_condition": "External call before state update",
+                                }
+                            ]
+                        },
+                    },
+                    {
+                        "id": "8",
+                        "name": "request_phase_transition",
+                        "arguments": {"target_phase": "VERIFY", "rationale": "verify"},
+                    },
+                ],
+                "usage": usage,
+            }
+
+        # Turn 5 (VERIFY part 1): stage 1 structure tool (STATIC beta.query excluded in VERIFY)
+        if (
+            "Current Phase: VERIFY" in user_msg
+            and "stage 1" not in user_msg
+            and "gamma.poc" not in user_msg
+            and self.turn == 5
+        ):
+            sent_tool_names = {str(t["name"]) for t in tools}
+            assert "beta.query" not in sent_tool_names
+            return {
+                "text": "Run stage 1 verify tool",
+                "tool_calls": [
+                    {"id": "9", "name": "alpha.trace", "arguments": {"file": "src/Vault.sol"}},
+                ],
+                "usage": usage,
+            }
+
+        # Turn 6 (VERIFY part 2): stage 3 dynamic tool (side-effect -> breaks to re-plan)
+        if "Current Phase: VERIFY" in user_msg and self.turn == 6:
+            return {
+                "text": "Run stage 3 dynamic PoC",
+                "tool_calls": [
+                    {"id": "11", "name": "gamma.poc", "arguments": {"file": "src/Vault.sol"}},
+                ],
+                "usage": usage,
+            }
+
+        # Turn 7 (VERIFY part 3): stage 4 returns not_applicable -> coverage complete!
+        return {
+            "text": "Run stage 4 onchain check",
+            "tool_calls": [
+                {"id": "12", "name": "delta.chain", "arguments": {"file": "src/Vault.sol"}},
+            ],
+            "usage": usage,
+        }
+
+
+def _e2e_specs() -> list[ToolSpec]:
+    return [
+        ToolSpec(
+            server="alpha",
+            name="scope",
+            full_name="alpha.scope",
+            description="Scope project",
+            input_schema={"type": "object", "properties": {"file": {"type": "string"}}},
+            read_only_hint=True,
+            meta=ToolMeta(
+                phases=[AuditPhase.SCOPING], capability=ToolCapability.STRUCTURE, stage=1
+            ),
+        ),
+        ToolSpec(
+            server="alpha",
+            name="map",
+            full_name="alpha.map",
+            description="Recon structure",
+            input_schema={"type": "object", "properties": {"file": {"type": "string"}}},
+            read_only_hint=True,
+            meta=ToolMeta(phases=[AuditPhase.RECON], capability=ToolCapability.STRUCTURE, stage=1),
+        ),
+        ToolSpec(
+            server="beta",
+            name="scan",
+            full_name="beta.scan",
+            description="Recon static",
+            input_schema={"type": "object", "properties": {"file": {"type": "string"}}},
+            read_only_hint=True,
+            meta=ToolMeta(phases=[AuditPhase.RECON], capability=ToolCapability.STATIC, stage=2),
+        ),
+        ToolSpec(
+            server="alpha",
+            name="trace",
+            full_name="alpha.trace",
+            description="Verify trace",
+            input_schema={"type": "object", "properties": {"file": {"type": "string"}}},
+            read_only_hint=True,
+            meta=ToolMeta(phases=[AuditPhase.VERIFY], capability=ToolCapability.STRUCTURE, stage=1),
+        ),
+        ToolSpec(
+            server="beta",
+            name="query",
+            full_name="beta.query",
+            description="Verify static query",
+            input_schema={"type": "object", "properties": {"file": {"type": "string"}}},
+            read_only_hint=True,
+            meta=ToolMeta(phases=[AuditPhase.VERIFY], capability=ToolCapability.STATIC, stage=2),
+        ),
+        ToolSpec(
+            server="gamma",
+            name="poc",
+            full_name="gamma.poc",
+            description="Verify dynamic PoC",
+            input_schema={"type": "object", "properties": {"file": {"type": "string"}}},
+            read_only_hint=False,
+            meta=ToolMeta(phases=[AuditPhase.VERIFY], capability=ToolCapability.DYNAMIC, stage=3),
+        ),
+        ToolSpec(
+            server="delta",
+            name="chain",
+            full_name="delta.chain",
+            description="Verify onchain",
+            input_schema={"type": "object", "properties": {"file": {"type": "string"}}},
+            read_only_hint=True,
+            meta=ToolMeta(phases=[AuditPhase.VERIFY], capability=ToolCapability.ONCHAIN, stage=4),
+        ),
+    ]
+
+
+async def test_full_scoping_to_report_autonomous_audit(tmp_path: Path) -> None:
+    hub = _ScriptedMcpHub(_e2e_specs())
+    reasoning = _E2EReasoning()
+    trace = TraceLogger(tmp_path / "trace.jsonl")
+
+    with ProjectStore(tmp_path / "store.sqlite") as store:
+        proj = store.get_or_create_project(tmp_path)
+        gate = CoverageGate(hub, store, proj.project_id)
+        orch = Orchestrator(hub, store, proj.project_id, trace_logger=trace, coverage_gate=gate)
+        ctx_mgr = ContextManager(hub, store, proj.project_id)
+        planner = Planner(reasoning, ctx_mgr, hub)
+        loop = AgentLoop(
+            planner=planner,
+            orchestrator=orch,
+            coverage_gate=gate,
+            verdict_engine=VerdictEngine(),
+            context_manager=ctx_mgr,
+            catalog=hub,
+            store=store,
+            project_id=proj.project_id,
+            approval_policy=AutonomousPolicy(),
+            trace_logger=trace,
+        )
+
+        out = await loop.start_audit(
+            AuditTaskRequest(
+                audit_target=str(tmp_path),
+                operation_mode=OperationMode.AUTONOMOUS,
+            )
+        )
+
+        assert out.status == SessionStatus.COMPLETED
+        assert loop.state.current_phase == AuditPhase.REPORT
+        assert any("remaining required tools: beta.scan" in msg for msg in reasoning.feedbacks)
+
+        assert len(out.findings) == 1
+        finding = out.findings[0]
+        assert finding.status == HypothesisStatus.CONFIRMED
+        assert finding.verification_level == VerificationLevel.L3
+        assert finding.severity == Severity.CRITICAL
+        assert len(finding.evidence_ids) >= 1
+        assert out.execution_summary["total_tokens"] == 7 * 250
+        assert len(trace.read_events()) >= 6
+
+
+async def test_budget_limit_stops_cleanly_and_marks_unverified(tmp_path: Path) -> None:
+    hub = _ScriptedMcpHub(_e2e_specs())
+    reasoning = _E2EReasoning()
+
+    with ProjectStore(tmp_path / "store.sqlite") as store:
+        proj = store.get_or_create_project(tmp_path)
+        gate = CoverageGate(hub, store, proj.project_id)
+        orch = Orchestrator(hub, store, proj.project_id, coverage_gate=gate)
+        ctx_mgr = ContextManager(hub, store, proj.project_id)
+        planner = Planner(reasoning, ctx_mgr, hub)
+        loop = AgentLoop(
+            planner=planner,
+            orchestrator=orch,
+            coverage_gate=gate,
+            verdict_engine=VerdictEngine(),
+            context_manager=ctx_mgr,
+            catalog=hub,
+            store=store,
+            project_id=proj.project_id,
+            approval_policy=AutonomousPolicy(),
+        )
+
+        out = await loop.start_audit(
+            AuditTaskRequest(
+                audit_target=str(tmp_path),
+                budget_config=BudgetConfig(max_steps=4),
+            )
+        )
+        assert out.status == SessionStatus.PARTIAL_STOPPED
+        assert "BUDGET_EXCEEDED" in out.termination_reason
+        assert out.execution_summary["executed_steps"] <= 4
+
+
+async def test_scoping_auto_advances_on_text_only_and_verify_nudges_readonly_loop(
+    tmp_path: Path,
+) -> None:
+    specs = [
+        *_e2e_specs(),
+        ToolSpec(
+            server="builder",
+            name="compile_check",
+            full_name="builder.compile_check",
+            description="Non-read-only STRUCTURE compile tool that does not edit .sol files",
+            input_schema={
+                "type": "object",
+                "properties": {"project_root": {"type": "string"}},
+                "required": ["project_root"],
+            },
+            read_only_hint=False,
+            meta=ToolMeta(
+                phases=[AuditPhase.SCOPING, AuditPhase.VERIFY],
+                capability=ToolCapability.STRUCTURE,
+                stage=1,
+            ),
+        ),
+        ToolSpec(
+            server="gamma",
+            name="create_test",
+            full_name="gamma.create_test",
+            description="Write minimal PoC test file",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "hypothesis_id": {"type": "string"},
+                    "test_code": {"type": "string"},
+                },
+                "required": ["hypothesis_id", "test_code"],
+            },
+            read_only_hint=False,
+            meta=ToolMeta(
+                phases=[AuditPhase.VERIFY],
+                capability=ToolCapability.DYNAMIC,
+                stage=3,
+            ),
+        ),
+    ]
+    hub = _ScriptedMcpHub(specs)
+
+    class _StallThenNudgeReasoning:
+        def __init__(self) -> None:
+            self.seen_messages: list[str] = []
+            self.verify_tool_lists: list[list[str]] = []
+            self.scoping_turns = 0
+            self.verify_turns = 0
+
+        async def generate_with_tools(
+            self,
+            system_prompt: str,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]],
+        ) -> dict[str, Any]:
+            user_msg = str(messages[0]["content"])
+            self.seen_messages.append(user_msg)
+            if "Current Phase: SCOPING" in user_msg:
+                self.scoping_turns += 1
+                if self.scoping_turns == 1:
+                    return {
+                        "text": "Running scope",
+                        "tool_calls": [
+                            {
+                                "id": "s1",
+                                "name": "alpha.scope",
+                                "arguments": {"file": "src/Vault.sol"},
+                            }
+                        ],
+                    }
+                # Always return plain text without tool_calls -> triggers SCOPING auto-advance
+                return {"text": "Scoping summary only, no tool call.", "tool_calls": []}
+
+            if "Current Phase: VERIFY" in user_msg:
+                self.verify_turns += 1
+                self.verify_tool_lists.append([str(t["name"]) for t in tools])
+                if self.verify_turns == 2:
+                    # STRUCTURE tool with read_only_hint=False MUST NOT reset non-PoC counter
+                    return {
+                        "text": "Compiling again",
+                        "tool_calls": [
+                            {
+                                "id": "v2",
+                                "name": "builder.compile_check",
+                                "arguments": {"project_root": "."},
+                            }
+                        ],
+                    }
+                if self.verify_turns <= 3:
+                    return {
+                        "text": "Reading again",
+                        "tool_calls": [
+                            {
+                                "id": f"v{self.verify_turns}",
+                                "name": "alpha.trace",
+                                "arguments": {"file": f"src/F{self.verify_turns}.sol"},
+                            }
+                        ],
+                    }
+                # Turn 4 (after >= 3 non-PoC steps): forced PoC tool list active
+                return {
+                    "text": "Writing PoC now",
+                    "tool_calls": [
+                        {
+                            "id": "v4",
+                            "name": "gamma.create_test",
+                            "arguments": {
+                                "hypothesis_id": "HYP-1",
+                                "test_code": "contract T {}",
+                            },
+                        }
+                    ],
+                }
+            return {"text": "noop", "tool_calls": []}
+
+    reasoning = _StallThenNudgeReasoning()
+    with ProjectStore(tmp_path / "store.sqlite") as store:
+        proj = store.get_or_create_project(tmp_path)
+        gate = CoverageGate(hub, store, proj.project_id)
+        orch = Orchestrator(hub, store, proj.project_id, coverage_gate=gate)
+        ctx_mgr = ContextManager(hub, store, proj.project_id)
+        planner = Planner(reasoning, ctx_mgr, hub, max_plan_retries=0)
+        loop = AgentLoop(
+            planner=planner,
+            orchestrator=orch,
+            coverage_gate=gate,
+            verdict_engine=VerdictEngine(),
+            context_manager=ctx_mgr,
+            catalog=hub,
+            store=store,
+            project_id=proj.project_id,
+            approval_policy=AutonomousPolicy(),
+        )
+
+        # Turn 1: executes alpha.scope in SCOPING
+        t1 = await loop.run_single_turn("AUD-AUTO", BudgetConfig())
+        assert t1.steps_executed == 1
+        assert loop.state.current_phase == AuditPhase.SCOPING
+
+        # Turn 2: LLM returns text-only -> SCOPING auto-advances to RECON
+        t2 = await loop.run_single_turn("AUD-AUTO", BudgetConfig())
+        assert t2.phase_transitioned_to == AuditPhase.RECON
+        assert loop.state.current_phase == AuditPhase.RECON
+
+        # Verify L5 nudge after >= 3 non-PoC steps (including STRUCTURE compile_check) in VERIFY
+        from veriagent.schemas import VulnerabilityHypothesis, VulnerabilityType
+
+        hyp = VulnerabilityHypothesis(
+            vulnerability_type=VulnerabilityType.REENTRANCY,
+            target_location=CodeLocation(file="src/Vault.sol", function="withdraw"),
+            trigger_condition="External call before state update",
+        )
+        store.save_hypothesis(proj.project_id, "AUD-AUTO", hyp)
+        loop.set_phase(AuditPhase.VERIFY)
+
+        fb: str | None = None
+        for _ in range(3):
+            turn_out = await loop.run_single_turn(
+                "AUD-AUTO",
+                BudgetConfig(),
+                execution_feedback=fb,
+            )
+            fb = turn_out.feedback
+
+        assert fb is not None
+        assert "VERIFY action required" in fb
+        assert "gamma.create_test(required: hypothesis_id, test_code)" in fb
+        assert "gamma.poc" in fb
+
+        # Turn 4 in VERIFY: available_tools filtered to ONLY DYNAMIC/FUZZ (read_only_hint=False)
+        # + request_phase_transition (no STATIC beta.query, no read-only alpha.trace/delta.chain)
+        t4_verify = await loop.run_single_turn(
+            "AUD-AUTO",
+            BudgetConfig(),
+            execution_feedback=fb,
+        )
+        assert t4_verify.steps_executed == 1
+        assert "beta.query" not in reasoning.verify_tool_lists[0]
+        assert reasoning.verify_tool_lists[3] == [
+            "gamma.poc",
+            "gamma.create_test",
+            "request_phase_transition",
+        ]

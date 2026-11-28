@@ -1,0 +1,147 @@
+"""Unit tests for mandatory Foundry PoC Linter (ADR D3)."""
+
+from pathlib import Path
+
+from veriagent.mcp_servers.poc_lint import lint_poc_source
+
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "poc_samples"
+
+
+def test_valid_reentrancy_poc_passes_lint() -> None:
+    source = (FIXTURES / "valid_reentrancy.t.sol").read_text(encoding="utf-8")
+    result = lint_poc_source(source, target_contract="Vault")
+    assert result.passed is True
+    assert result.violations == []
+
+
+def test_forbids_vm_ffi() -> None:
+    source = (FIXTURES / "cheat_vm_ffi.t.sol").read_text(encoding="utf-8")
+    result = lint_poc_source(source, target_contract="Vault")
+    assert result.passed is False
+    assert any(v.rule == "FORBIDDEN_VM_FFI" for v in result.violations)
+
+
+def test_forbids_vm_store_and_vm_etch() -> None:
+    code = """
+    contract BadTest is Test {
+        Vault vault;
+        function test_Cheat() public {
+            vm.store(address(vault), bytes32(0), bytes32(uint256(1)));
+            vm.etch(address(vault), hex"00");
+            vault.withdraw(1);
+            assertEq(address(vault).balance, 0);
+        }
+    }
+    """
+    result = lint_poc_source(code, target_contract="Vault")
+    rules = {v.rule for v in result.violations}
+    assert "FORBIDDEN_VM_STORE" in rules
+    assert "FORBIDDEN_VM_ETCH" in rules
+
+
+def test_forbids_privileged_prank() -> None:
+    source = (FIXTURES / "cheat_prank_owner.t.sol").read_text(encoding="utf-8")
+    result = lint_poc_source(source, target_contract="Vault")
+    assert result.passed is False
+    assert any(v.rule == "FORBIDDEN_PRIVILEGED_PRANK" for v in result.violations)
+
+    # Allowed explicitly only if privilege acquisition was established earlier
+    allowed = lint_poc_source(source, target_contract="Vault", allow_privileged_prank=True)
+    assert allowed.passed is True
+
+
+def test_rejects_missing_target_call_and_trivial_assert() -> None:
+    code = """
+    contract EmptyTest is Test {
+        Vault vault;
+        function test_Fake() public {
+            assertTrue(true);
+        }
+    }
+    """
+    result = lint_poc_source(code, target_contract="Vault")
+    rules = {v.rule for v in result.violations}
+    assert "MISSING_TARGET_CALL" in rules
+    assert "TRIVIAL_ASSERTION" in rules
+
+
+def test_catches_evasion_camelcase_prank_whitespace_store_and_helper_prank() -> None:
+    # 1. CamelCase variable `vaultOwner` + whitespace `vm . store`
+    evasion_1 = """
+    contract EvasionTest is Test {
+        Vault vault;
+        address vaultOwner = address(0x1);
+        function test_Evasion() public {
+            vm . store(address(vault), bytes32(0), bytes32(uint256(99)));
+            vm.startPrank(vaultOwner);
+            vault.withdraw(1 ether);
+            assertEq(address(vault).balance, 0);
+        }
+    }
+    """
+    res1 = lint_poc_source(evasion_1, target_contract="Vault")
+    rules1 = {v.rule for v in res1.violations}
+    assert "FORBIDDEN_VM_STORE" in rules1
+    assert "FORBIDDEN_PRIVILEGED_PRANK" in rules1
+
+    # 2. Privileged prank hidden in internal helper, while setUp() prank remains allowed
+    evasion_2 = """
+    contract HelperEvasionTest is Test {
+        Vault vault;
+        address protocolAdmin = address(0x2);
+        function _stealAsAdmin() internal {
+            vm.prank(protocolAdmin);
+            vault.withdraw(1 ether);
+        }
+        function test_Exploit() public {
+            _stealAsAdmin();
+            assertEq(address(vault).balance, 0);
+        }
+    }
+    """
+    res2 = lint_poc_source(evasion_2, target_contract="Vault")
+    assert res2.passed is False
+    assert any(v.rule == "FORBIDDEN_PRIVILEGED_PRANK" for v in res2.violations)
+
+    # 3. Legitimate vm.prank(owner) inside setUp() ONLY is allowed
+    valid_with_setup_prank = """
+    contract ValidSetupTest is Test {
+        Vault vault;
+        address owner = address(0x1);
+        address attacker = address(0xBEEF);
+        function setUp() public {
+            vm.prank(owner);
+            vault = new Vault();
+        }
+        function test_Exploit() public {
+            vm.prank(attacker);
+            vault.withdraw(1 ether);
+            assertEq(address(vault).balance, 0);
+        }
+    }
+    """
+    res3 = lint_poc_source(valid_with_setup_prank, target_contract="Vault")
+    assert res3.passed is True
+
+
+def test_allows_multi_solc_deploy_code_with_attacker_value_call() -> None:
+    code = """
+    interface IReentrancyDAO { function withdrawAll() external; }
+    contract Attacker {
+        function attack() external payable {}
+    }
+    contract PoC_MultiSolcTest {
+        IReentrancyDAO public target;
+        function setUp() public {
+            address deployed = vm.deployCode("Reentrancy_dao.sol:ReentrancyDAO");
+            target = IReentrancyDAO(deployed);
+        }
+        function test_Exploit() public {
+            Attacker attacker = new Attacker();
+            attacker.attack{value: 1 ether}();
+            assertEq(address(target).balance, 0);
+        }
+    }
+    """
+    res = lint_poc_source(code, target_contract="ReentrancyDAO")
+    assert res.passed is True, res.violations

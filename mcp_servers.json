@@ -1,0 +1,65 @@
+{
+  "$schema": "https://modelcontextprotocol.io/schemas/mcp-servers.json",
+  "mcpServers": {
+    "fs": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "veriagent.mcp_servers.fs_server"],
+      "env": {},
+      "enabled": true,
+      "description": "Workspace-scoped file exploration, ripgrep search, AST symbol lookup, and isolated PoC writer"
+    },
+    "slither": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "veriagent.mcp_servers.slither_server"],
+      "env": {},
+      "enabled": true,
+      "description": "Slither AST, inheritance/call graphs, project-level detectors, and hypothesis-level finding queries"
+    },
+    "w3goaudit": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "veriagent.mcp_servers.w3goaudit_server"],
+      "env": {},
+      "enabled": true,
+      "description": "W3GoAudit Tree-sitter/WQL static scan, hypothesis queries, and auth/workflow semantic extraction"
+    },
+    "ocr": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "veriagent.mcp_servers.ocr_server"],
+      "env": {},
+      "enabled": true,
+      "description": "Open Code Review rule-based anti-pattern and syntax scanner"
+    },
+    "foundry": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "veriagent.mcp_servers.foundry_server"],
+      "env": {
+        "FOUNDRY_FFI": "false"
+      },
+      "enabled": true,
+      "description": "Foundry compiler, PoC lint + forge test runner, fuzz/invariant testing, and storage layout inspection"
+    },
+    "onchain": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "veriagent.mcp_servers.onchain_server"],
+      "env": {},
+      "enabled": true,
+      "description": "Read-only local Anvil fork inspection via cast call and cast storage (returns not_applicable if no OnchainTarget)"
+    },
+    "echidna": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "plugins.template_mcp_server.echidna_server"],
+      "env": {
+        "FOUNDRY_FFI": "false"
+      },
+      "enabled": false,
+      "description": "Reference MCP plugin for Echidna property-based fuzzing (enable once plugin is scaffolded)"
+    }
+  }
+}

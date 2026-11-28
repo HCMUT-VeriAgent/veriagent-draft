@@ -1,0 +1,62 @@
+# VeriAgent runtime, isolated workspaces & local smoke artifacts
+.veriagent/
+memory/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# SQLite databases & journals
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Tool & test caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Foundry build outputs (if run outside isolated workspaces)
+out/
+cache/
+broadcast/
+
+# LaTeX build artifacts (Report/)
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.lof
+*.lot
+*.out
+*.synctex.gz
+*.toc
+
+# Logs, temporary files, OS & editor artifacts
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
