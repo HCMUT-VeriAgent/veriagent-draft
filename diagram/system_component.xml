@@ -2,160 +2,173 @@
   <root>
     <mxCell id="0" />
     <mxCell id="1" parent="0" />
-    <mxCell id="pkg_1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;fontStyle=1;fontSize=12;fillColor=light-dark(#f2fdf3, #152116);strokeColor=#455A64;fontColor=#1E293B;spacingTop=6;roundedPerimeter=1;" value="&lt;font style=&quot;font-size: 13px;&quot;&gt;1. Lớp Giao diện &amp;amp; Điều phối Ứng dụng (CLI &amp;amp; Application Layer)&lt;/font&gt;" vertex="1">
+    <mxCell id="pkg_1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;fontStyle=1;fontSize=12;fillColor=light-dark(#f2fdf3, #152116);strokeColor=#455A64;fontColor=#1E293B;spacingTop=6;roundedPerimeter=1;" value="&lt;font style=&quot;font-size: 13px;&quot;&gt;1. Lớp Giao diện CLI &amp;amp; Cô lập Workspace (veriagent/cli/)&lt;/font&gt;" vertex="1">
       <mxGeometry height="120" width="900" x="380" y="30" as="geometry" />
     </mxCell>
-    <mxCell id="comp_user" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#C8E6C9;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;Người dùng / Dự án Solidity&lt;/b&gt;" vertex="1">
-      <mxGeometry height="60" width="290" x="410" y="70" as="geometry" />
+    <mxCell id="comp_user" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#C8E6C9;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;Người dùng / Dự án Solidity&lt;/b&gt;&lt;br&gt;(.sol đơn lẻ hoặc Foundry Project)" vertex="1">
+      <mxGeometry height="62" width="290" x="410" y="68" as="geometry" />
     </mxCell>
-    <mxCell id="comp_app" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#C8E6C9;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;Giao diện CLI &amp;amp; AuditSessionRunner&lt;/b&gt;" vertex="1">
-      <mxGeometry height="60" width="330" x="910" y="70" as="geometry" />
+    <mxCell id="comp_app" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#C8E6C9;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;CLI (cli/main.py) &amp;amp; Workspace Isolation&lt;/b&gt;&lt;br&gt;(Auto-load .env, Copy &amp;amp; Multi-solc Scaffold)" vertex="1">
+      <mxGeometry height="62" width="380" x="870" y="68" as="geometry" />
     </mxCell>
-    <mxCell id="pkg_2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;fontStyle=1;fontSize=12;fillColor=light-dark(#f5fbff, #14212a);strokeColor=#455A64;fontColor=#1E293B;spacingTop=6;roundedPerimeter=1;" value="&lt;font style=&quot;font-size: 13px;&quot;&gt;2. Lớp Điều phối Tác nhân (Agent Core)&lt;/font&gt;" vertex="1">
-      <mxGeometry height="310" width="900" x="380" y="210" as="geometry" />
+    <mxCell id="pkg_2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;fontStyle=1;fontSize=12;fillColor=light-dark(#f5fbff, #14212a);strokeColor=#455A64;fontColor=#1E293B;spacingTop=6;roundedPerimeter=1;" value="&lt;font style=&quot;font-size: 13px;&quot;&gt;2. Lớp Điều phối Tác nhân (Agent Core -- Open-Closed)&lt;/font&gt;" vertex="1">
+      <mxGeometry height="360" width="900" x="380" y="195" as="geometry" />
     </mxCell>
-    <mxCell id="comp_mode" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#E3F2FD;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;Mode Controller&lt;/b&gt;&lt;br&gt;(Chế độ REPL / Autonomous)" vertex="1">
-      <mxGeometry height="60" width="260" x="990" y="259.5" as="geometry" />
+    <mxCell id="comp_verdict" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#DCEDC8;strokeColor=#2E7D32;fontColor=#0F172A;fontSize=11;" value="&lt;b&gt;VerdictEngine&lt;/b&gt;&lt;br&gt;(L1 / L2 / L3 &amp;amp;&lt;br&gt;CONFIRMED / REJECTED / UNVERIFIED)" vertex="1">
+      <mxGeometry height="72" width="220" x="400" y="242" as="geometry" />
     </mxCell>
-    <mxCell id="comp_loop" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#BBDEFB;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;Agent Loop&lt;/b&gt;&lt;br&gt;(5 bước &amp;amp; Plan - Act - Observe - Reflect)" vertex="1">
-      <mxGeometry height="75" width="210" x="647" y="252" as="geometry" />
+    <mxCell id="comp_loop" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#BBDEFB;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;Agent Loop&lt;/b&gt;&lt;br&gt;(5-Phase FSM, Plan-Act-Observe-Reflect&lt;br&gt;&amp;amp; BudgetConfig)" vertex="1">
+      <mxGeometry height="75" width="245" x="650" y="240" as="geometry" />
     </mxCell>
-    <mxCell id="comp_planner" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#E3F2FD;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;Planner&lt;/b&gt;&lt;br&gt;(Sinh &amp;amp; Kiểm tra AuditPlan)" vertex="1">
-      <mxGeometry height="65" width="230" x="1020" y="425" as="geometry" />
+    <mxCell id="comp_mode" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#E3F2FD;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;Mode Controller &amp;amp; IApprovalPolicy&lt;/b&gt;&lt;br&gt;(REPL [y/n] Gate / AutonomousPolicy)" vertex="1">
+      <mxGeometry height="72" width="265" x="985" y="242" as="geometry" />
     </mxCell>
-    <mxCell id="comp_orch" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#E3F2FD;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;Orchestrator&lt;/b&gt;&lt;br&gt;(Điều phối gọi Tool &amp;amp; Chuẩn hóa)" vertex="1">
-      <mxGeometry height="65" width="250" x="410" y="425" as="geometry" />
+    <mxCell id="comp_orch" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#E3F2FD;strokeColor=#1565C0;fontColor=#0F172A;fontSize=11;" value="&lt;b&gt;Orchestrator&lt;/b&gt;&lt;br&gt;(Epoch Cache, Stuck Guard,&lt;br&gt;Stage Check &amp;amp; TraceLogger)" vertex="1">
+      <mxGeometry height="75" width="205" x="400" y="440" as="geometry" />
     </mxCell>
-    <mxCell id="comp_ctx" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#E3F2FD;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;Context Manager&lt;/b&gt;&lt;br&gt;(Chọn lọc &amp;amp; Nén AuditContext)" vertex="1">
-      <mxGeometry height="65" width="250" x="710" y="425" as="geometry" />
+    <mxCell id="comp_covgate" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#FFF9C4;strokeColor=#F57F17;fontColor=#0F172A;fontSize=11;" value="&lt;b&gt;CoverageGate&lt;/b&gt;&lt;br&gt;(ICoverageGate &amp;amp; Dynamic&lt;br&gt;Verification Matrix / STALE)" vertex="1">
+      <mxGeometry height="75" width="215" x="625" y="440" as="geometry" />
+    </mxCell>
+    <mxCell id="comp_ctx" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#E3F2FD;strokeColor=#1565C0;fontColor=#0F172A;fontSize=11;" value="&lt;b&gt;Context Manager&lt;/b&gt;&lt;br&gt;(L0-L5 Prompt Assembler&lt;br&gt;&amp;amp; 30k-40k Token Budget)" vertex="1">
+      <mxGeometry height="75" width="195" x="860" y="440" as="geometry" />
+    </mxCell>
+    <mxCell id="comp_planner" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#E3F2FD;strokeColor=#1565C0;fontColor=#0F172A;fontSize=11;" value="&lt;b&gt;Planner&lt;/b&gt;&lt;br&gt;(Native Tool-Calling &amp;amp;&lt;br&gt;AuditPlan &amp;le; 3 Steps)" vertex="1">
+      <mxGeometry height="75" width="185" x="1075" y="440" as="geometry" />
     </mxCell>
     <mxCell id="pkg_prompt" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;fontStyle=1;fontSize=12;fillColor=light-dark(#fbfaef, #1e1804);strokeColor=#455A64;fontColor=#1E293B;spacingTop=6;roundedPerimeter=1;" value="&lt;font style=&quot;font-size: 13px;&quot;&gt;Hệ thống Suy luận &amp;amp; Prompt&lt;/font&gt;" vertex="1">
-      <mxGeometry height="310" width="350" x="1340" y="210" as="geometry" />
+      <mxGeometry height="360" width="350" x="1340" y="195" as="geometry" />
     </mxCell>
-    <mxCell id="comp_prompt" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#FFECB3;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;System Prompt 6 Tầng (L0 - L5)&lt;/b&gt;&lt;br&gt;(PP 5 bước, Checklist,&lt;br&gt;Quy tắc Evidence-first &amp;amp; Triage)" vertex="1">
-      <mxGeometry height="80" width="300" x="1365" y="260" as="geometry" />
+    <mxCell id="comp_prompt" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#FFECB3;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;System Prompt 6 Tầng (L0 - L5)&lt;/b&gt;&lt;br&gt;(L0-L3 tĩnh, L4 Native Tools động,&lt;br&gt;L5 AuditContext + Prior Findings)" vertex="1">
+      <mxGeometry height="85" width="300" x="1365" y="245" as="geometry" />
     </mxCell>
-    <mxCell id="comp_llm" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#FFE082;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;LLM API&lt;/b&gt;&lt;br&gt;(Structured Output)" vertex="1">
-      <mxGeometry height="75" width="260" x="1385" y="415" as="geometry" />
+    <mxCell id="comp_llm" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#FFE082;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;LLMClient (IReasoning)&lt;/b&gt;&lt;br&gt;(Native Tool-Calling, temp=0.0,&lt;br&gt;Backoff/Jitter &amp;amp; Fallback Models)" vertex="1">
+      <mxGeometry height="85" width="275" x="1378" y="430" as="geometry" />
     </mxCell>
-    <mxCell id="pkg_3a" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;fontStyle=1;fontSize=12;fillColor=#FFF7E3;strokeColor=#455A64;fontColor=#1E293B;spacingTop=6;roundedPerimeter=1;" value="&lt;font style=&quot;font-size: 13px;&quot;&gt;3A. Lớp Công cụ Kiểm toán (MCP Tool Registry &amp;amp; 5 Adapters)&lt;/font&gt;" vertex="1">
-      <mxGeometry height="270" width="1029" x="154" y="603" as="geometry" />
+    <mxCell id="pkg_3a" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;fontStyle=1;fontSize=12;fillColor=#FFF7E3;strokeColor=#455A64;fontColor=#1E293B;spacingTop=6;roundedPerimeter=1;" value="&lt;font style=&quot;font-size: 13px;&quot;&gt;3A. Lớp Công cụ MCP (McpClientHub &amp;amp; Isolated stdio MCP Servers)&lt;/font&gt;" vertex="1">
+      <mxGeometry height="275" width="1029" x="154" y="618" as="geometry" />
     </mxCell>
-    <mxCell id="comp_reg" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#FFE0B2;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;MCP Tool Registry&lt;/b&gt;" vertex="1">
-      <mxGeometry height="60" width="340" x="499" y="665" as="geometry" />
+    <mxCell id="comp_reg" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#FFE0B2;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;McpClientHub (IMcpHub / IToolCatalog)&lt;/b&gt;&lt;br&gt;(mcp_servers.json, stdio JSON-RPC, Lazy-Start, Auto-Restart, Timeout)" vertex="1">
+      <mxGeometry height="62" width="460" x="435" y="670" as="geometry" />
     </mxCell>
-    <mxCell id="comp_fs" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=11;" value="&lt;b&gt;Filesystem &amp;amp; AST Adapter&lt;/b&gt;" vertex="1">
-      <mxGeometry height="60" width="195" x="170" y="768" as="geometry" />
+    <mxCell id="comp_fs" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=11;" value="&lt;b&gt;fs MCP Server&lt;/b&gt;&lt;br&gt;(list, read, search, find_symbol,&lt;br&gt;write_poc | MCP roots)" vertex="1">
+      <mxGeometry height="74" width="215" x="174" y="782" as="geometry" />
     </mxCell>
-    <mxCell id="comp_slither" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=11;" value="&lt;b&gt;Slither Adapter&lt;/b&gt;" vertex="1">
-      <mxGeometry height="60" width="160" x="394" y="768" as="geometry" />
+    <mxCell id="comp_slither" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=11;" value="&lt;b&gt;slither MCP Server&lt;/b&gt;&lt;br&gt;(get_ast, graphs, run_detectors,&lt;br&gt;query_findings | Noise Filter)" vertex="1">
+      <mxGeometry height="74" width="225" x="414" y="782" as="geometry" />
     </mxCell>
-    <mxCell id="comp_w3go" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=11;" value="&lt;b&gt;W3GoAudit Adapter&lt;/b&gt;" vertex="1">
-      <mxGeometry height="60" width="173" x="582.5" y="768" as="geometry" />
+    <mxCell id="comp_foundry" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=11;" value="&lt;b&gt;foundry MCP Server&lt;/b&gt;&lt;br&gt;(compile, run_test + PoC Lint,&lt;br&gt;run_fuzz_invariant | FFI=false)" vertex="1">
+      <mxGeometry height="74" width="230" x="664" y="782" as="geometry" />
     </mxCell>
-    <mxCell id="comp_ocr" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=11;" value="&lt;b&gt;OCR Adapter&lt;/b&gt;" vertex="1">
-      <mxGeometry height="60" width="160" x="792" y="768" as="geometry" />
+    <mxCell id="comp_ext" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#F1F8E9;strokeColor=#558B2F;dashed=1;fontSize=11;" value="&lt;b&gt;Extensible MCP Servers&lt;/b&gt;&lt;br&gt;(w3goaudit, ocr, onchain, echidna)&lt;br&gt;&lt;i&gt;Zero Core Edits via mcp_servers.json&lt;/i&gt;" vertex="1">
+      <mxGeometry height="74" width="245" x="918" y="782" as="geometry" />
     </mxCell>
-    <mxCell id="comp_foundry" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=11;" value="&lt;b&gt;Foundry PoC Adapter&lt;/b&gt;" vertex="1">
-      <mxGeometry height="54" width="175" x="987" y="768" as="geometry" />
+    <mxCell id="pkg_3b" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;fontStyle=1;fontSize=12;fillColor=#F3EFF6;strokeColor=#455A64;fontColor=#1E293B;spacingTop=6;roundedPerimeter=1;" value="&lt;font style=&quot;font-size: 13px;&quot;&gt;3B. Lớp Lưu trữ Liên phiên &amp;amp; Quan sát (ProjectStore &amp;amp; TraceLogger)&lt;/font&gt;" vertex="1">
+      <mxGeometry height="275" width="489" x="1201" y="618" as="geometry" />
     </mxCell>
-    <mxCell id="pkg_3b" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;fontStyle=1;fontSize=12;fillColor=#F3EFF6;strokeColor=#455A64;fontColor=#1E293B;spacingTop=6;roundedPerimeter=1;" value="&lt;font style=&quot;font-size: 13px;&quot;&gt;3B. Lớp Lưu trữ Ngữ cảnh &amp;amp; Bằng chứng (Context &amp;amp; Memory Manager)&lt;/font&gt;" vertex="1">
-      <mxGeometry height="273" width="489" x="1201" y="600" as="geometry" />
+    <mxCell id="comp_mem" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#D1C4E9;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;ProjectStore (project_store.sqlite -- 7 bảng)&lt;/b&gt;&lt;br&gt;&lt;div style=&quot;text-align:left;padding-left:6px;font-size:11px;margin-top:4px;&quot;&gt;- projects &amp;amp; files (SHA-256 hash &amp;rarr; STALE)&lt;br&gt;- hypotheses, findings, evidence (N-N join)&lt;br&gt;- tool_runs (Epoch Cache &amp;amp; Stuck Index)&lt;br&gt;- Atomic JSON Snapshot &amp;amp; TraceLogger (trace.jsonl)&lt;/div&gt;" vertex="1">
+      <mxGeometry height="150" width="415" x="1240" y="695" as="geometry" />
     </mxCell>
-    <mxCell id="comp_mem" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#D1C4E9;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;Memory Manager &amp;amp; JSON Session Storage&lt;/b&gt;&lt;br&gt;&lt;div style=&quot;text-align:left;padding-left:6px;font-size:11px;margin-top:4px;&quot;&gt;- ContractContext&lt;br&gt;- ToolResultRecord&lt;br&gt;- VulnerabilityHypothesis&lt;br&gt;- Evidence&lt;br&gt;- AuditFinding&lt;/div&gt;" vertex="1">
-      <mxGeometry height="117" width="350" x="1273" y="698" as="geometry" />
+    <mxCell id="pkg_4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;fontStyle=1;fontSize=12;fillColor=#F2F3F5;strokeColor=#455A64;fontColor=#1E293B;spacingTop=6;roundedPerimeter=1;" value="4. Lớp Sinh Báo cáo (ReportGenerator -- Provides IAuditReport)" vertex="1">
+      <mxGeometry height="130" width="900" x="380" y="945" as="geometry" />
     </mxCell>
-    <mxCell id="pkg_4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;fontStyle=1;fontSize=12;fillColor=#F2F3F5;strokeColor=#455A64;fontColor=#1E293B;spacingTop=6;roundedPerimeter=1;" value="4. Lớp Sinh Báo cáo (Report Generator)" vertex="1">
-      <mxGeometry height="125" width="900" x="380" y="915" as="geometry" />
+    <mxCell id="comp_repgen" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#E1BEE7;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;ReportGenerator (Provides IAuditReport)&lt;/b&gt;&lt;br&gt;(Evidence Cross-Check &amp;amp; trace.jsonl Telemetry)" vertex="1">
+      <mxGeometry height="68" width="330" x="450" y="986" as="geometry" />
     </mxCell>
-    <mxCell id="comp_repgen" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#E1BEE7;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;Report Generator&lt;/b&gt;&lt;br&gt;(Đối chiếu Finding - Evidence &amp;amp; Kết xuất)" vertex="1">
-      <mxGeometry height="65" width="300" x="460" y="955" as="geometry" />
+    <mxCell id="comp_report" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#F8BBD0;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;Báo cáo Kiểm toán Đầu ra&lt;/b&gt;&lt;br&gt;(Định dạng Markdown &amp;amp; JSON)" vertex="1">
+      <mxGeometry height="68" width="275" x="920" y="986" as="geometry" />
     </mxCell>
-    <mxCell id="comp_report" parent="1" style="shape=component;align=center;spacingLeft=18;whiteSpace=wrap;html=1;fillColor=#F8BBD0;strokeColor=#1565C0;fontColor=#0F172A;" value="&lt;b&gt;Báo cáo Kiểm toán Đầu ra&lt;/b&gt;&lt;br&gt;(Định dạng JSON &amp;amp; Markdown)" vertex="1">
-      <mxGeometry height="65" width="267" x="920" y="955" as="geometry" />
-    </mxCell>
+    <!-- Edges -->
     <mxCell id="e_u_app" edge="1" parent="1" source="comp_user" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;" target="comp_app" value="Lệnh audit &amp;amp; Tham số">
       <mxGeometry relative="1" as="geometry" />
     </mxCell>
     <mxCell id="e_app_mode" edge="1" parent="1" source="comp_app" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;" target="comp_mode" value="AuditTaskRequest">
-      <mxGeometry relative="1" x="-0.074" as="geometry">
-        <mxPoint as="offset" />
-        <Array as="points">
-          <mxPoint x="1125" y="212.94" />
-          <mxPoint x="1125" y="212.94" />
-        </Array>
-      </mxGeometry>
+      <mxGeometry relative="1" as="geometry" />
     </mxCell>
-    <mxCell id="e_mode_loop" edge="1" parent="1" source="comp_mode" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;" target="comp_loop" value="IAuditControl">
-      <mxGeometry relative="1" y="12" as="geometry">
+    <mxCell id="e_mode_loop" edge="1" parent="1" source="comp_mode" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;" target="comp_loop" value="IAuditControl / IApprovalPolicy">
+      <mxGeometry relative="1" y="14" as="geometry">
         <mxPoint as="offset" />
       </mxGeometry>
     </mxCell>
-    <mxCell id="e_loop_orch" edge="1" parent="1" source="comp_loop" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;exitX=0.25;exitY=1;entryX=0.5;entryY=0;" target="comp_orch" value="IActionExecution">
+    <mxCell id="e_loop_verdict" edge="1" parent="1" source="comp_loop" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#2E7D32;fontSize=11;" target="comp_verdict" value="L1/L2/L3">
+      <mxGeometry relative="1" as="geometry" />
+    </mxCell>
+    <mxCell id="e_loop_orch" edge="1" parent="1" source="comp_loop" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;exitX=0.15;exitY=1;entryX=0.5;entryY=0;" target="comp_orch" value="IActionExecution">
       <mxGeometry relative="1" x="-0.2" as="geometry">
         <mxPoint as="offset" />
       </mxGeometry>
     </mxCell>
-    <mxCell id="e_loop_ctx" edge="1" parent="1" source="comp_loop" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" target="comp_ctx" value="IContextAccess">
+    <mxCell id="e_loop_covgate" edge="1" parent="1" source="comp_loop" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#F57F17;fontSize=11;exitX=0.45;exitY=1;entryX=0.5;entryY=0;" target="comp_covgate" value="ICoverageGate">
       <mxGeometry relative="1" as="geometry" />
     </mxCell>
-    <mxCell id="e_loop_plan" edge="1" parent="1" source="comp_loop" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;exitX=0.75;exitY=1;entryX=0.5;entryY=0;" target="comp_planner" value="IPlanning">
-      <mxGeometry relative="1" x="-0.2" as="geometry">
+    <mxCell id="e_loop_ctx" edge="1" parent="1" source="comp_loop" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;exitX=0.7;exitY=1;entryX=0.5;entryY=0;" target="comp_ctx" value="IContextAccess">
+      <mxGeometry relative="1" as="geometry" />
+    </mxCell>
+    <mxCell id="e_loop_plan" edge="1" parent="1" source="comp_loop" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;exitX=0.9;exitY=1;entryX=0.5;entryY=0;" target="comp_planner" value="IPlanning">
+      <mxGeometry relative="1" x="-0.15" as="geometry">
         <mxPoint as="offset" />
         <Array as="points">
-          <mxPoint x="803.5" y="357" />
-          <mxPoint x="1135" y="357" />
+          <mxPoint x="870" y="362" />
+          <mxPoint x="1167" y="362" />
         </Array>
       </mxGeometry>
     </mxCell>
-    <mxCell id="e_plan_prompt" edge="1" parent="1" source="comp_planner" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" target="comp_prompt" value="IReasoning">
-      <mxGeometry relative="1" x="0.0025" y="-2" as="geometry">
-        <mxPoint as="offset" />
-      </mxGeometry>
-    </mxCell>
-    <mxCell id="e_prompt_llm" edge="1" parent="1" source="comp_prompt" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;" target="comp_llm">
+    <mxCell id="e_plan_prompt" edge="1" parent="1" source="comp_planner" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" target="comp_llm" value="IReasoning">
       <mxGeometry relative="1" as="geometry" />
     </mxCell>
-    <mxCell id="e_orch_reg" edge="1" parent="1" source="comp_orch" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" target="comp_reg" value="IToolExecution">
+    <mxCell id="e_prompt_llm" edge="1" parent="1" source="comp_prompt" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;" target="comp_llm" value="L0-L5 Prompt">
       <mxGeometry relative="1" as="geometry" />
     </mxCell>
-    <mxCell id="e_ctx_mem" edge="1" parent="1" source="comp_ctx" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;exitX=0.5;exitY=1;" target="comp_mem" value="IMemoryAccess">
-      <mxGeometry relative="1" x="-0.1279" as="geometry">
-        <Array as="points">
-          <mxPoint x="835" y="561.1" />
-          <mxPoint x="1449.7" y="561.1" />
-        </Array>
-      </mxGeometry>
-    </mxCell>
-    <mxCell id="e_reg_fs" edge="1" parent="1" source="comp_reg" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" target="comp_fs">
+    <mxCell id="e_orch_reg" edge="1" parent="1" source="comp_orch" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;exitX=0.5;exitY=1;entryX=0.3;entryY=0;" target="comp_reg" value="IMcpHub (tools/call)">
       <mxGeometry relative="1" as="geometry" />
     </mxCell>
-    <mxCell id="e_reg_slither" edge="1" parent="1" source="comp_reg" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" target="comp_slither">
+    <mxCell id="e_cov_reg" edge="1" parent="1" source="comp_covgate" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;dashed=1;strokeColor=#E65100;fontSize=11;exitX=0.5;exitY=1;entryX=0.65;entryY=0;" target="comp_reg" value="IToolCatalog (Verification Matrix)">
       <mxGeometry relative="1" as="geometry" />
     </mxCell>
-    <mxCell id="e_reg_w3go" edge="1" parent="1" source="comp_reg" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" target="comp_w3go">
-      <mxGeometry relative="1" as="geometry" />
-    </mxCell>
-    <mxCell id="e_reg_ocr" edge="1" parent="1" source="comp_reg" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" target="comp_ocr">
-      <mxGeometry relative="1" as="geometry" />
-    </mxCell>
-    <mxCell id="e_reg_foundry" edge="1" parent="1" source="comp_reg" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" target="comp_foundry">
-      <mxGeometry relative="1" as="geometry" />
-    </mxCell>
-    <mxCell id="e_loop_repgen" edge="1" parent="1" source="comp_loop" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;exitX=0;exitY=0.5;entryX=0;entryY=0.5;" target="comp_repgen" value="IAuditReport">
-      <mxGeometry relative="1" x="-0.1136" as="geometry">
-        <mxPoint as="offset" />
-        <Array as="points">
-          <mxPoint x="134.2" y="289.5" />
-          <mxPoint x="134.2" y="987.5" />
-        </Array>
-      </mxGeometry>
-    </mxCell>
-    <mxCell id="e_mem_repgen" edge="1" parent="1" source="comp_mem" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;dashed=1;strokeColor=#334155;fontSize=11;exitX=0.5;exitY=1;entryX=0.5;entryY=1;" target="comp_repgen" value="Truy xuất Evidence &amp;amp; Finding">
+    <mxCell id="e_ctx_mem" edge="1" parent="1" source="comp_ctx" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;fontSize=11;exitX=0.5;exitY=1;" target="comp_mem" value="ProjectStore (L5 / STALE)">
       <mxGeometry relative="1" as="geometry">
         <Array as="points">
-          <mxPoint x="1455" y="1078.9" />
-          <mxPoint x="595" y="1078.9" />
+          <mxPoint x="957" y="585" />
+          <mxPoint x="1447" y="585" />
+        </Array>
+      </mxGeometry>
+    </mxCell>
+    <mxCell id="e_orch_mem" edge="1" parent="1" source="comp_orch" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;dashed=1;strokeColor=#5E35B1;fontSize=11;exitX=0.8;exitY=1;" target="comp_mem" value="Epoch Cache / ToolRun">
+      <mxGeometry relative="1" as="geometry">
+        <Array as="points">
+          <mxPoint x="564" y="568" />
+          <mxPoint x="1350" y="568" />
+        </Array>
+      </mxGeometry>
+    </mxCell>
+    <mxCell id="e_reg_fs" edge="1" parent="1" source="comp_reg" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;exitX=0.2;exitY=1;entryX=0.5;entryY=0;" target="comp_fs">
+      <mxGeometry relative="1" as="geometry" />
+    </mxCell>
+    <mxCell id="e_reg_slither" edge="1" parent="1" source="comp_reg" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;exitX=0.4;exitY=1;entryX=0.5;entryY=0;" target="comp_slither">
+      <mxGeometry relative="1" as="geometry" />
+    </mxCell>
+    <mxCell id="e_reg_foundry" edge="1" parent="1" source="comp_reg" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#334155;exitX=0.65;exitY=1;entryX=0.5;entryY=0;" target="comp_foundry">
+      <mxGeometry relative="1" as="geometry" />
+    </mxCell>
+    <mxCell id="e_reg_ext" edge="1" parent="1" source="comp_reg" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;dashed=1;strokeColor=#558B2F;exitX=0.85;exitY=1;entryX=0.5;entryY=0;" target="comp_ext">
+      <mxGeometry relative="1" as="geometry" />
+    </mxCell>
+    <!-- IAuditReport Dependency Inversion (ADR D10): CLI/AgentLoop depends on IAuditReport provided by ReportGenerator -->
+    <mxCell id="e_loop_repgen" edge="1" parent="1" source="comp_app" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;dashed=1;strokeColor=#6A1B9A;fontSize=11;exitX=0;exitY=0.5;entryX=0;entryY=0.5;" target="comp_repgen" value="&amp;laquo;uses&amp;raquo; IAuditReport (Provided by ReportGenerator)">
+      <mxGeometry relative="1" x="-0.05" as="geometry">
+        <mxPoint as="offset" />
+        <Array as="points">
+          <mxPoint x="780" y="99" />
+          <mxPoint x="780" y="165" />
+          <mxPoint x="115" y="165" />
+          <mxPoint x="115" y="1020" />
+        </Array>
+      </mxGeometry>
+    </mxCell>
+    <mxCell id="e_mem_repgen" edge="1" parent="1" source="comp_mem" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;dashed=1;strokeColor=#334155;fontSize=11;exitX=0.5;exitY=1;entryX=0.5;entryY=1;" target="comp_repgen" value="Đọc Evidence, Finding &amp;amp; trace.jsonl">
+      <mxGeometry relative="1" as="geometry">
+        <Array as="points">
+          <mxPoint x="1447" y="1100" />
+          <mxPoint x="615" y="1100" />
         </Array>
       </mxGeometry>
     </mxCell>

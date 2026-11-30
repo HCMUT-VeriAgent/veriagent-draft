@@ -319,20 +319,60 @@ CLI được gọi qua module Python (chưa đăng ký console script):
 | `--report-dir` | `.veriagent/workspaces/<audit_id>/reports` | Thư mục xuất báo cáo. |
 | `--report-formats` | `markdown json` | Một hoặc nhiều giá trị: `markdown`, `md`, `json`. |
 
-### 7.2 Chế độ REPL
+### 7.2 Chế độ REPL (`--mode repl`)
+
+Chế độ REPL cho phép kiểm toán viên điều khiển từng bước, tự động phê duyệt tool read-only (`readOnlyHint=true`), và hỏi xác nhận `[REPL Gate] ... [y/n]:` trước mọi tool có side-effect (`foundry.compile_project`, `fs.write_poc`, `foundry.run_test`). Nếu chọn `n` hoặc `n: <lý do>`, lệnh bị chặn (`DENIED`) và lý do được đưa vào `execution_feedback` để agent re-plan ở lượt sau.
 
 | Lệnh | Mô tả |
 | --- | --- |
-| `/status` | Pha hiện tại, số bước, `workspace_epoch`, tokens, chi phí, coverage. |
-| `/scope <file...>` | Đặt scope và chạy một lượt lập kế hoạch ở pha hiện tại. |
-| `/hypo` hoặc `/hypo list` | Liệt kê giả thuyết. |
-| `/hypo add <VULN_TYPE> <file> [function] -- <trigger>` | Thêm giả thuyết thủ công. |
-| `/verify <hypothesis_id>` | Chuyển sang `VERIFY` và chạy một lượt cho giả thuyết. |
-| `/run <server.tool> <json_args>` | Gọi trực tiếp một MCP tool (luôn đi qua `Orchestrator`). |
-| `/report` | Kết thúc phiên và xuất báo cáo. |
-| `/quit`, `/exit` | Thoát. |
+| `/status` | Đồng bộ hash `.sol`, hiển thị pha hiện tại, số bước, `workspace_epoch`, tokens, chi phí, số giả thuyết `stale`, và trạng thái `CoverageGate`. |
+| `/scope [file...]` | Xem hoặc đặt scope ưu tiên rồi chạy một lượt lập kế hoạch ở pha hiện tại. |
+| `/hypo` hoặc `/hypo list` | Liệt kê giả thuyết đã lưu trong `project_store.sqlite` (kèm trạng thái `OPEN`, `IN_PROGRESS`, `CONFIRMED`, `STALE`...). |
+| `/hypo add <VULN_TYPE> <file> [function] -- <trigger>` | Thêm giả thuyết thủ công (hệ thống tự sinh mã `HYP-...`). |
+| `/verify <hypothesis_id>` | Chuyển sang `VERIFY` và chạy một lượt xác minh cho giả thuyết. |
+| `/run <server.tool> <json_args>` | Gọi trực tiếp một MCP tool qua `Orchestrator` (ghi `ToolRun`, `Evidence` và `trace.jsonl`). |
+| `<chỉ dẫn tự do>` | Nhập câu lệnh tự nhiên không có `/` để hướng dẫn LLM chạy 1 lượt (ví dụ chuyển pha `SCOPING → RECON → HYPOTHESIS` để tự đề xuất giả thuyết). |
+| `/report` | Kết thúc phiên và xuất báo cáo Markdown + JSON. |
+| `/quit`, `/exit` | Thoát phiên REPL. |
 
 `VULN_TYPE` thuộc enum `VulnerabilityType`: `REENTRANCY`, `ACCESS_CONTROL`, `ARITHMETIC`, `UNCHECKED_LOW_LEVEL_CALL`, `ORACLE_MANIPULATION`, `FLASH_LOAN`, `DENIAL_OF_SERVICE`, `FRONT_RUNNING`, `BAD_RANDOMNESS`, `TIME_MANIPULATION`, `SHORT_ADDRESS`, `SIGNATURE_REPLAY`, `PROXY_STORAGE_COLLISION`, `PRECISION_LOSS`, `LOGIC_ERROR`.
+
+#### Ví dụ chạy REPL trên hợp đồng SmartBugs (`samples\smartbugs\simple_dao.sol`)
+
+```powershell
+$env:PATH = "$env:USERPROFILE\.foundry\bin;$env:PATH"
+solc-select install 0.4.26
+solc-select use 0.4.26
+
+.\.venv\Scripts\python.exe -m veriagent.cli.main audit samples\smartbugs\simple_dao.sol `
+  --mode repl `
+  --mcp-config .veriagent\mcp_servers.smoke.json `
+  --db .veriagent\smartbugs_store.sqlite `
+  --max-steps 40 `
+  --max-cost 2.0 `
+  --report-dir .veriagent\smartbugs_reports `
+  --report-formats markdown json
+```
+
+Phiên tương tác mẫu trong dấu nhắc `veriagent[SCOPING]>`:
+
+```text
+veriagent[SCOPING]> /scope src/simple_dao.sol
+veriagent[SCOPING]> /hypo add REENTRANCY src/simple_dao.sol withdraw -- External call.value before credit[msg.sender] -= amount
+veriagent[SCOPING]> /hypo list
+veriagent[SCOPING]> /verify <HYP-...>
+# Khi hiện [REPL Gate] cho fs.write_poc / foundry.run_test -> gõ y rồi Enter (hoặc n: <lý do> để thử DENIED re-plan)
+veriagent[VERIFY]> /status
+veriagent[VERIFY]> /report
+```
+
+*(Hoặc để VeriAgent tự suy luận giả thuyết mà không cần `/hypo add`: gõ lần lượt `Finish scoping and transition to RECON` → `Run all reconnaissance and static analysis tools on src/simple_dao.sol` → `Analyze src/simple_dao.sol and propose concrete vulnerability hypotheses using propose_hypotheses` → `/hypo list` → `/verify <HYP-...>`.)*
+
+Chạy bộ test REPL tự động offline (kiểm chứng bộ nhớ liên phiên SQLite, phát hiện `STALE`, đủ lệnh REPL và `DENIED` re-plan):
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests/integration/test_repl_e2e.py tests/cli/test_mode_controller_repl.py -v
+```
 
 ---
 

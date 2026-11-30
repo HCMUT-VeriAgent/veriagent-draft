@@ -70,7 +70,13 @@ solc --version
 
 ### Nạp `.env` vào phiên PowerShell hiện tại
 
-Do `veriagent/cli/main.py` đọc trực tiếp từ `os.environ`, hãy chạy đoạn lệnh sau mỗi khi mở cửa sổ PowerShell mới để nạp `.env`:
+Từ phiên bản hiện tại, `veriagent/cli/main.py` **tự động nạp file `.env`** ở thư mục làm việc hiện tại bằng `python-dotenv` (`override=False`, không ghi đè biến đã export sẵn trong shell). Bạn chỉ cần sao chép `.env.example` sang `.env` rồi điền `VERIAGENT_API_KEY`:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Nếu muốn nạp thủ công vào PowerShell để kiểm tra nhanh trước khi chạy (tùy chọn):
 
 ```powershell
 Get-Content .env | ForEach-Object {
@@ -78,11 +84,6 @@ Get-Content .env | ForEach-Object {
         [System.Environment]::SetEnvironmentVariable($matches[1].Trim(), $matches[2].Trim(), 'Process')
     }
 }
-```
-
-Kiểm tra nhanh biến đã vào phiên chưa (không in lộ toàn bộ key):
-
-```powershell
 Write-Host "Provider=$env:VERIAGENT_PROVIDER | Model=$env:VERIAGENT_MODEL | KeySet=$([bool]$env:VERIAGENT_API_KEY)"
 ```
 
@@ -196,23 +197,110 @@ Trong quá trình chạy, VeriAgent sẽ tự động đi qua 5 pha:
 
 ### Cách B — Chạy tương tác từng bước (`--mode repl`)
 
-Nếu muốn kiểm soát từng bước và phê duyệt trước khi chạy tool có side-effect (`write_poc`, `run_test`):
+Chế độ REPL cho phép kiểm toán viên điều khiển trực tiếp từng bước, kiểm tra trạng thái `ICoverageGate`, phê duyệt thủ công trước mọi tool có side-effect (`fs.write_poc`, `foundry.run_test`), và tận dụng bộ nhớ liên phiên `project_store.sqlite`.
+
+#### 1. Khởi chạy phiên REPL
 
 ```powershell
 .\.venv\Scripts\python.exe -m veriagent.cli.main audit .veriagent\smoke_vault `
   --mode repl `
   --mcp-config .veriagent\mcp_servers.smoke.json `
   --db .veriagent\smoke_store.sqlite `
-  --report-dir .veriagent\smoke_vault\reports
+  --max-steps 40 `
+  --max-cost 2.0 `
+  --report-dir .veriagent\smoke_vault\reports `
+  --report-formats markdown json
 ```
 
-Các lệnh hữu ích trong dấu nhắc `veriagent[SCOPING]>`:
-- `/status` — Xem pha hiện tại, số bước đã chạy và danh sách giả thuyết.
-- `/scope src/Vault.sol` — Chạy lượt lập kế hoạch ở pha hiện tại với chỉ dẫn ưu tiên.
-- `/run slither.run_detectors {"target_path": "."}` — Gọi trực tiếp một MCP tool qua `Orchestrator`.
-- `/hypo` — Yêu cầu chuyển sang / thực thi lượt suy luận giả thuyết.
-- `/verify <hypothesis_id>` — Thực thi lượt xác minh cho một giả thuyết cụ thể (hệ thống sẽ hỏi xác nhận `y/n` khi gặp tool ghi PoC hoặc chạy `forge test`).
-- `/report` — Kết thúc phiên và xuất báo cáo.
+> CLI tự động sao chép `.veriagent\smoke_vault` sang workspace cô lập `.veriagent\workspaces\<audit_id>\workspace\` (không sửa trực tiếp thư mục nguồn), đồng thời đồng bộ mã băm `sha256` của toàn bộ file `.sol` vào `--db`.
+
+#### 2. Bảng lệnh REPL đầy đủ (tại dấu nhắc `veriagent[<PHASE>]>`)
+
+| Lệnh | Chức năng | Ví dụ |
+| --- | --- | --- |
+| `/scope [files...]` | Xem hoặc đặt phạm vi ưu tiên rồi chạy 1 lượt lập kế hoạch | `/scope src/Vault.sol` |
+| `/hypo` hoặc `/hypo list` | Liệt kê tất cả giả thuyết đã lưu (kèm trạng thái `OPEN`, `CONFIRMED`, `STALE`...) | `/hypo list` |
+| `/hypo add <TYPE> <file> [fn] -- <trigger>` | Thêm giả thuyết thủ công vào `project_store.sqlite` (hệ thống tự cấp `HYP-...`) | `/hypo add REENTRANCY src/Vault.sol withdraw -- External call before state update` |
+| `/verify <hypothesis_id>` | Chuyển sang pha `VERIFY` và chạy 1 lượt xác minh cho giả thuyết chỉ định | `/verify HYP-01...` |
+| `/run <server.tool> <json_args>` | Gọi trực tiếp một MCP tool qua `Orchestrator` (ghi `ToolRun`, `Evidence` & `trace.jsonl`) | `/run slither.run_detectors {"target_path": "."}` |
+| `/status` | Đồng bộ lại hash `.sol`, hiển thị `phase`, `steps`, `epoch`, `tokens`, `cost`, `hypotheses`, `stale` và trạng thái `CoverageGate` | `/status` |
+| `<chỉ dẫn tự do>` | Gửi chỉ dẫn tự nhiên không bắt đầu bằng `/` để chạy 1 lượt agent | `Focus on reentrancy in withdraw() using read-only checks` |
+| `/report` | Chốt báo cáo (Markdown + JSON) và thoát REPL | `/report` |
+| `/quit` hoặc `/exit` | Thoát phiên REPL (vẫn chốt tổng kết phiên) | `/quit` |
+
+#### 3. Cơ chế phê duyệt Human-in-the-loop (`[y/n]` & `DENIED` re-plan)
+
+- **Tool read-only (`readOnlyHint=true`)** như `fs.read_file`, `slither.run_detectors`: được tự động phê duyệt (`APPROVED`).
+- **Tool có side-effect (`readOnlyHint=false`)** như `foundry.compile_project`, `fs.write_poc`, `foundry.run_test`: hệ thống xả bộ đệm bàn phím thừa (Windows TTY), dừng lại và hỏi:
+  ```text
+  [REPL Gate] Execute side-effect tool 'foundry.run_test' (...)? [y/n]:
+  ```
+  - Nhập `y` / `yes` rồi Enter: cho phép thực thi.
+  - Nhập `n` / `no` (hoặc kèm lý do `n: do not run forge yet`): lệnh **không bị thực thi**, hệ thống ghi nhận trạng thái `DENIED` và nạp lý do vào `execution_feedback` để lượt tiếp theo agent tự động re-plan bước thay thế.
+  - Nếu nhấn Enter rỗng, hệ thống hỏi lại để tránh từ chối nhầm do ký tự xuống dòng thừa khi copy/paste.
+
+#### 4. Ví dụ thực tế: Chạy REPL trên SmartBugs (`samples\smartbugs\simple_dao.sol`)
+
+File mẫu `samples\smartbugs\simple_dao.sol` (`pragma solidity ^0.4.2`, chứa lỗi **Reentrancy** ở `SimpleDAO.withdraw`) được CLI tự động copy và auto-scaffold Foundry offline (multi-solc `0.4.26` + `0.8.x` + vendored `forge-std`):
+
+```powershell
+# 1. Thiết lập PATH Foundry và solc 0.4.x cho Slither
+$env:PATH = "$env:USERPROFILE\.foundry\bin;$env:PATH"
+solc-select install 0.4.26
+solc-select use 0.4.26
+
+# 2. Khởi chạy phiên REPL trực tiếp trên file đơn .sol
+.\.venv\Scripts\python.exe -m veriagent.cli.main audit samples\smartbugs\simple_dao.sol `
+  --mode repl `
+  --mcp-config .veriagent\mcp_servers.smoke.json `
+  --db .veriagent\smartbugs_store.sqlite `
+  --max-steps 40 `
+  --max-cost 2.0 `
+  --report-dir .veriagent\smartbugs_reports `
+  --report-formats markdown json
+```
+
+Trong dấu nhắc REPL, bạn có thể chọn **1 trong 2 cách**:
+
+- **Cách 1 — Thêm giả thuyết nhanh và xác minh ngay:**
+  ```text
+  veriagent[SCOPING]> /scope src/simple_dao.sol
+  veriagent[SCOPING]> /hypo add REENTRANCY src/simple_dao.sol withdraw -- External call.value before credit[msg.sender] -= amount
+  veriagent[SCOPING]> /hypo list
+  veriagent[SCOPING]> /verify <HYP-...>
+  ```
+  *(Khi hiện `[REPL Gate]` cho `fs.write_poc` và `foundry.run_test`, gõ `y` rồi Enter; có thể gõ thêm chỉ dẫn tự do hoặc `/run foundry.run_test {"project_root": ".", "match_path": "test/veriagent_poc/PoC_<HYP-...>.t.sol", "hypothesis_id": "<HYP-...>"}` để chạy thẳng `forge test`)*
+  ```text
+  veriagent[VERIFY]> /status
+  veriagent[VERIFY]> /report
+  ```
+
+- **Cách 2 — Để VeriAgent tự suy luận & đề xuất giả thuyết qua các pha (`SCOPING` → `RECON` → `HYPOTHESIS`):**
+  ```text
+  veriagent[SCOPING]> Finish scoping and transition to RECON
+  veriagent[RECON]> Run all reconnaissance and static analysis tools on src/simple_dao.sol
+  veriagent[HYPOTHESIS]> Analyze src/simple_dao.sol and propose concrete vulnerability hypotheses using propose_hypotheses
+  veriagent[HYPOTHESIS]> /hypo list
+  veriagent[HYPOTHESIS]> /verify <HYP-...>
+  veriagent[VERIFY]> /report
+  ```
+
+#### 5. Kịch bản kiểm chứng bộ nhớ liên phiên (`project_store.sqlite`) & phát hiện `STALE`
+
+1. **Phiên 1 (tạo và lưu finding):** Khởi chạy lệnh REPL ở mục 1, chạy `/scope src/Vault.sol` → `/hypo add ...` → `/verify <HYP-...>` (bấm `y` để duyệt PoC) → `/report`. Finding (`CONFIRMED`, `L3`) và `Evidence` được lưu vào `.veriagent\smoke_store.sqlite`.
+2. **Phiên 2 (code chưa đổi):** Chạy lại đúng lệnh REPL trên cùng `--db .veriagent\smoke_store.sqlite`, gõ `/status` và `/hypo list`:
+   - `stale=0`, giả thuyết cũ giữ nguyên `CONFIRMED` (`complete=True`), được nạp lại vào context L5 và **không cần verify thừa lại**.
+3. **Phiên 3 (sửa 1 dòng trong `src/Vault.sol`):** Chỉnh sửa 1 dòng trong `.veriagent\smoke_vault\src\Vault.sol`, sau đó chạy lại REPL (hoặc gõ `/status` nếu sửa trực tiếp trong workspace đang mở):
+   - Hệ thống phát hiện thay đổi mã băm `sha256`, tăng `workspace_epoch`, và tự động chuyển giả thuyết liên quan sang `STALE` (`complete=False`).
+   - Khi chạy `/verify <HYP-...>`, `CoverageGate` không tái sử dụng kết quả/PoC cũ của Phiên 1 mà buộc chạy xác minh mới trên mã nguồn đã chỉnh sửa.
+
+#### 6. Chạy bộ test REPL tự động (offline, không tốn API key)
+
+Để kiểm chứng nhanh toàn bộ luồng REPL (bao gồm bộ nhớ liên phiên, phát hiện `STALE`, tất cả lệnh `/scope`, `/hypo`, `/verify`, `/run`, `/status`, `/report` và `DENIED` re-plan):
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests/integration/test_repl_e2e.py tests/cli/test_mode_controller_repl.py -v
+```
 
 ---
 
@@ -229,13 +317,14 @@ Sau khi lệnh kết thúc (exit code `0`), màn hình in ra JSON tổng kết c
    - Bảng **Evidence Cross-Check** có đầy đủ `resource_uri` (`veriagent://runs/...`) và mã băm `sha256`, không có dòng `MISSING`.
    - Mục **Telemetry & Cost** hiển thị `Trace Available: True`, tổng số `LLM Calls`, `MCP Calls`, và `Tokens > 0`.
 
-2. **Mã nguồn PoC thật do Agent sinh ra:**
+2. **Mã nguồn PoC thật do Agent sinh ra (trong workspace cô lập của phiên audit):**
    ```powershell
-   Get-ChildItem .veriagent\smoke_vault\test\veriagent_poc -ErrorAction SilentlyContinue
+   Get-ChildItem .veriagent\workspaces\*\workspace\test\veriagent_poc -ErrorAction SilentlyContinue
    ```
    Bạn có thể tự chạy lại độc lập để kiểm chứng:
    ```powershell
-   Push-Location .veriagent\smoke_vault
+   $latestWs = Get-ChildItem .veriagent\workspaces | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+   Push-Location "$($latestWs.FullName)\workspace"
    forge test -vvv
    Pop-Location
    ```
