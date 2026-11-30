@@ -13,6 +13,7 @@ from veriagent.schemas import (
     CoverageItem,
     CoverageReport,
     EvidenceType,
+    HypothesisStatus,
     ToolCapability,
     ToolRun,
     ToolRunStatus,
@@ -64,8 +65,38 @@ class CoverageGate:
             raise KeyError(f"Unknown hypothesis_id: '{hypothesis_id}'")
 
         matrix = await self.build_verification_matrix()
-        runs = self._store.list_tool_runs(self._project_id, hypothesis_id=hypothesis_id)
-        project_runs = self._store.list_tool_runs(self._project_id)
+
+        if hypothesis.status == HypothesisStatus.STALE:
+            stale_items = [
+                CoverageItem(
+                    tool_name=spec.full_name,
+                    capability=spec.meta.capability.value,
+                    stage=spec.meta.stage,
+                    satisfied=False,
+                    reason="Hypothesis is STALE after source file change; re-verification required",
+                )
+                for spec in matrix
+            ]
+            return CoverageReport(
+                hypothesis_id=hypothesis_id,
+                complete=False,
+                items=stale_items,
+                missing_tools=[spec.full_name for spec in matrix],
+            )
+
+        scoped_audit_id: str | None = None
+        if hypothesis.unverified_reason == "REVERIFY_AFTER_STALE":
+            scoped_audit_id = self._store.get_hypothesis_audit_id(hypothesis_id)
+
+        runs = self._store.list_tool_runs(
+            self._project_id,
+            audit_id=scoped_audit_id,
+            hypothesis_id=hypothesis_id,
+        )
+        project_runs = self._store.list_tool_runs(
+            self._project_id,
+            audit_id=scoped_audit_id,
+        )
         has_recon_static_ok = any(
             r.hypothesis_id is None and r.status == ToolRunStatus.OK for r in project_runs
         )
@@ -74,7 +105,10 @@ class CoverageGate:
             for r in project_runs
             if r.hypothesis_id is None and r.status == ToolRunStatus.OK
         }
-        hyp_evidence = self._store.list_evidence_for_hypothesis(hypothesis_id)
+        hyp_evidence = self._store.list_evidence_for_hypothesis(
+            hypothesis_id,
+            audit_id=scoped_audit_id,
+        )
         has_verified_l3_poc = any(
             ev.evidence_type == EvidenceType.POC_TEST
             and ev.content.get("passed") is True

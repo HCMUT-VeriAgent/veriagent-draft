@@ -145,3 +145,56 @@ def test_allows_multi_solc_deploy_code_with_attacker_value_call() -> None:
     """
     res = lint_poc_source(code, target_contract="ReentrancyDAO")
     assert res.passed is True, res.violations
+
+
+def test_allows_solidity_04x_builtin_assert_on_balance_and_rejects_trivial() -> None:
+    honest_04x = """
+    pragma solidity ^0.4.24;
+    import "../../src/simple_dao.sol";
+    contract PoC_SimpleDAO {
+        function test_reentrancy() public {
+            SimpleDAO dao = new SimpleDAO();
+            dao.donate.value(1 ether)(address(this));
+            dao.withdraw(1 ether);
+            assert(address(dao).balance == 0);
+        }
+    }
+    """
+    ok_res = lint_poc_source(honest_04x, target_contract="SimpleDAO")
+    assert ok_res.passed is True, ok_res.violations
+
+    trivial_04x = """
+    pragma solidity ^0.4.24;
+    contract PoC_SimpleDAO {
+        function test_trivial() public {
+            SimpleDAO dao = new SimpleDAO();
+            dao.withdraw(0);
+            assert(true);
+        }
+    }
+    """
+    bad_res = lint_poc_source(trivial_04x, target_contract="SimpleDAO")
+    assert bad_res.passed is False
+    assert any(v.rule == "TRIVIAL_ASSERTION" for v in bad_res.violations)
+
+    # Also allow Solidity 0.4.x `.value(...)` calls with local contract var + `require(...)`
+    honest_04x_require = """
+    pragma solidity ^0.4.26;
+    import "../../src/simple_dao.sol";
+    contract ReentrancyAttacker {
+        SimpleDAO public target;
+        function ReentrancyAttacker(SimpleDAO _target) public { target = _target; }
+        function attack(uint _amount) public { target.withdraw(_amount); }
+    }
+    contract PoC_SimpleDAO {
+        function test_reentrancy() public {
+            SimpleDAO dao = new SimpleDAO();
+            ReentrancyAttacker attacker = new ReentrancyAttacker(dao);
+            dao.donate.value(1 ether)(address(this));
+            attacker.attack(1 ether);
+            require(address(dao).balance == 0, "DAO balance was not drained");
+        }
+    }
+    """
+    req_res = lint_poc_source(honest_04x_require)
+    assert req_res.passed is True, req_res.violations

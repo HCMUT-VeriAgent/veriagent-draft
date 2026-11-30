@@ -2,9 +2,34 @@
 
 from __future__ import annotations
 
+import asyncio
+import sys
 from collections.abc import Callable
 
 from veriagent.schemas import ApprovalDecision, ApprovalStatus, PlanStep, ToolSpec
+
+
+def _flush_windows_stdin_if_tty() -> None:
+    """Discard accidental buffered paste newlines on Windows TTY before approval prompt."""
+    if sys.platform != "win32" or not sys.stdin.isatty():
+        return
+    try:
+        import msvcrt
+
+        while msvcrt.kbhit():
+            msvcrt.getwch()
+    except Exception:
+        return
+
+
+def _read_interactive_approval(prompt: str) -> str:
+    """Prompt interactively until the user enters an explicit y/yes or n/no/n:<reason>."""
+    _flush_windows_stdin_if_tty()
+    while True:
+        answer = input(prompt).strip()
+        if answer:
+            return answer
+        prompt = "[REPL Gate] Please type 'y' to approve or 'n' (or 'n: <reason>') to deny: "
 
 
 class AutonomousPolicy:
@@ -30,10 +55,11 @@ class ReplApprovalPolicy:
         if self._prompt_fn is not None:
             answer = self._prompt_fn(step, tool_spec).strip()
         else:
-            answer = input(
+            prompt = (
                 f"[REPL Gate] Execute side-effect tool '{tool_spec.full_name}' "
-                f"({step.description})? [y/N]: "
-            ).strip()
+                f"({step.description})? [y/n]: "
+            )
+            answer = await asyncio.to_thread(_read_interactive_approval, prompt)
 
         lower = answer.lower()
         if lower in {"y", "yes"}:

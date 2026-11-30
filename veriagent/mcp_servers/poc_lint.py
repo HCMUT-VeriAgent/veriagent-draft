@@ -43,7 +43,8 @@ _PRANK_RE = re.compile(
 )
 
 _ASSERT_RE = re.compile(
-    r"\bassert(?:True|False|Eq|NotEq|Gt|Ge|Lt|Le|ApproxEqAbs|ApproxEqRel)\s*\(([^;]+)\);",
+    r"\b(?:assert(?:True|False|Eq|NotEq|Gt|Ge|Lt|Le|ApproxEqAbs|ApproxEqRel)?|require)"
+    r"\s*\(([^;]+)\);",
     re.DOTALL,
 )
 
@@ -119,10 +120,10 @@ def _detect_target_identifiers(clean_source: str, target_contract: str | None) -
             for m in decl_re.finditer(clean_source):
                 identifiers.add(m.group(1))
     else:
-        # Generic fallback: detect contract-typed state vars excluding Test/Vm/console
+        # Generic fallback: detect contract-typed state & local vars excluding Test/Vm/console
         decl_re = re.compile(
             r"\b([A-Z][A-Za-z0-9_]*)\s+(?:public\s+|internal\s+|private\s+|immutable\s+)*"
-            r"([a-z_][A-Za-z0-9_]*)\s*;"
+            r"([a-z_][A-Za-z0-9_]*)\s*[;=]"
         )
         ignored_types = {"Vm", "Test", "StdCheats", "String", "Bytes"}
         for m in decl_re.finditer(clean_source):
@@ -183,16 +184,16 @@ def lint_poc_source(
                 )
 
     # 4. Require actual call(s) to target contract inside test* functions
-    non_vm_call_re = re.compile(
-        r"\b([A-Za-z_][A-Za-z0-9_]*)\.[A-Za-z_][A-Za-z0-9_]*\s*(?:\{[^}]*\})?\s*\("
+    # Support both modern `{value: ...}(...)` and Solidity 0.4.x `.value(...)(...)`
+    call_suffix = (
+        r"\.[A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*(?:value|gas)\s*\([^)]*\))*\s*(?:\{[^}]*\})?\s*\("
     )
+    non_vm_call_re = re.compile(rf"\b([A-Za-z_][A-Za-z0-9_]*){call_suffix}")
     target_ids = _detect_target_identifiers(clean, target_contract)
     has_target_call = False
     if target_ids:
         for ident in target_ids:
-            call_re = re.compile(
-                rf"\b{re.escape(ident)}\.[A-Za-z_][A-Za-z0-9_]*\s*(?:\{{[^}}]*\}})?\s*\("
-            )
+            call_re = re.compile(rf"\b{re.escape(ident)}{call_suffix}")
             if call_re.search(combined_test_code):
                 has_target_call = True
                 break

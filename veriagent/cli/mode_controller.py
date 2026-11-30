@@ -5,21 +5,24 @@ from __future__ import annotations
 import json
 import shlex
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
 
-from veriagent.core.agent_loop import AgentLoop
+from veriagent.core.agent_loop import AgentLoop, extract_evidence_from_result
+from veriagent.core.context_manager import ContextManager
 from veriagent.core.coverage_gate import CoverageGate
 from veriagent.core.interfaces import IApprovalPolicy, IToolCatalog
 from veriagent.core.orchestrator import Orchestrator
-from veriagent.memory.project_store import ProjectStore
+from veriagent.memory.project_store import FileSyncReport, ProjectStore
 from veriagent.schemas import (
     ApprovalStatus,
     AuditPhase,
     AuditSessionOutput,
     AuditTaskRequest,
     CodeLocation,
+    ContextUpdateRequest,
     ExecutionRequest,
     OperationMode,
     PlanStep,
@@ -49,6 +52,8 @@ class ModeController:
         store: ProjectStore,
         project_id: str,
         approval_policy: IApprovalPolicy,
+        workspace_root: Path | None = None,
+        context_manager: ContextManager | None = None,
     ) -> None:
         self._agent_loop = agent_loop
         self._orchestrator = orchestrator
@@ -57,7 +62,19 @@ class ModeController:
         self._store = store
         self._project_id = project_id
         self._approval_policy = approval_policy
+        self._workspace_root = Path(workspace_root) if workspace_root is not None else None
+        self._context_manager = context_manager
         self._pending_feedback: str | None = None
+
+    def _sync_workspace_files(self) -> FileSyncReport | None:
+        """Re-hash `.sol` files to detect mid-session edits and mark affected hypotheses STALE."""
+        if self._workspace_root is None:
+            return None
+        report = self._store.sync_project_files(self._project_id, self._workspace_root)
+        if report.modified or report.deleted:
+            new_epoch = self._orchestrator.bump_workspace_epoch()
+            self._agent_loop.state.workspace_epoch = new_epoch
+        return report
 
     async def run(
         self,
@@ -72,6 +89,7 @@ class ModeController:
         reader = input_fn or input
         writer = output_fn or print
         self._agent_loop.reset_state(AuditPhase.SCOPING)
+        self._sync_workspace_files()
 
         while True:
             try:
@@ -123,6 +141,7 @@ class ModeController:
             )
 
         if line == "/report":
+            self._sync_workspace_files()
             summary = self._agent_loop.finalize_report(request.audit_id)
             return ReplCommandResult(
                 command="/report",
@@ -135,6 +154,7 @@ class ModeController:
             )
 
         if line == "/status":
+            sync_report = self._sync_workspace_files()
             hyps = self._store.list_hypotheses(self._project_id)
             cov_map: dict[str, Any] = {}
             for h in hyps:
@@ -145,27 +165,32 @@ class ModeController:
                     "missing": rep.missing_tools,
                 }
             state = self._agent_loop.state
+            stale_count = sum(1 for h in hyps if h.status.value == "STALE")
             msg = (
                 f"phase={state.current_phase.value} steps={state.executed_steps} "
                 f"epoch={self._orchestrator.workspace_epoch} "
                 f"tokens={self._agent_loop.total_tokens} "
                 f"cost=${self._agent_loop.total_cost_usd:.4f} "
-                f"hypotheses={len(hyps)}"
+                f"hypotheses={len(hyps)} stale={stale_count}"
             )
+            status_data: dict[str, Any] = {
+                "phase": state.current_phase.value,
+                "executed_steps": state.executed_steps,
+                "workspace_epoch": self._orchestrator.workspace_epoch,
+                "total_tokens": self._agent_loop.total_tokens,
+                "total_cost_usd": self._agent_loop.total_cost_usd,
+                "stale_count": stale_count,
+                "coverage": cov_map,
+            }
+            if sync_report is not None:
+                status_data["file_sync"] = sync_report.model_dump(mode="json")
             return ReplCommandResult(
                 command="/status",
                 output=msg,
-                data={
-                    "phase": state.current_phase.value,
-                    "executed_steps": state.executed_steps,
-                    "workspace_epoch": self._orchestrator.workspace_epoch,
-                    "total_tokens": self._agent_loop.total_tokens,
-                    "total_cost_usd": self._agent_loop.total_cost_usd,
-                    "coverage": cov_map,
-                },
+                data=status_data,
             )
 
-        if line.startswith("/scope"):
+        if line == "/scope" or line.startswith("/scope "):
             parts = shlex.split(line)
             if len(parts) > 1:
                 request.scope = parts[1:]
@@ -189,10 +214,12 @@ class ModeController:
                 data={"scope": request.scope},
             )
 
-        if line.startswith("/hypo"):
+        if line == "/hypo" or line.startswith("/hypo "):
+            self._sync_workspace_files()
             return await self._handle_hypo_command(request, line)
 
-        if line.startswith("/verify"):
+        if line == "/verify" or line.startswith("/verify "):
+            self._sync_workspace_files()
             parts = shlex.split(line)
             if len(parts) < 2:
                 return ReplCommandResult(
@@ -217,7 +244,7 @@ class ModeController:
                 data=outcome.model_dump(mode="json"),
             )
 
-        if line.startswith("/run "):
+        if line == "/run" or line.startswith("/run "):
             return await self._handle_run_command(request, line)
 
         return ReplCommandResult(
@@ -345,6 +372,28 @@ class ModeController:
                 hypothesis_id=step.hypothesis_id,
             )
         )
+        hyp_obj = self._store.get_hypothesis(step.hypothesis_id) if step.hypothesis_id else None
+        fallback_loc = hyp_obj.target_location if hyp_obj is not None else None
+        evs = extract_evidence_from_result(exec_res, spec, fallback_location=fallback_loc)
+        if evs:
+            exec_res.evidence = evs
+        if self._context_manager is not None:
+            await self._context_manager.update_context(
+                ContextUpdateRequest(
+                    audit_id=request.audit_id,
+                    step_id=step.step_id,
+                    execution_result=exec_res,
+                )
+            )
+        elif evs:
+            hyp_ids = [step.hypothesis_id] if step.hypothesis_id else []
+            for ev in evs:
+                self._store.save_evidence(
+                    self._project_id,
+                    request.audit_id,
+                    ev,
+                    hypothesis_ids=hyp_ids,
+                )
         return ReplCommandResult(
             command="/run",
             output=f"{tool_name} -> {exec_res.status.value}",
