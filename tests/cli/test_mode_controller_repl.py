@@ -271,3 +271,21 @@ def test_cli_argument_parser() -> None:
     assert args.target == "./contracts"
     assert args.mode == "repl"
     assert args.max_steps == 25
+    assert args.max_tokens == 800_000
+    assert args.max_recon_steps == 6
+
+    custom = parser.parse_args(
+        [
+            "audit",
+            "./repo",
+            "--scope",
+            "src/WellUpgradeable.sol",
+            "--max-tokens",
+            "600000",
+            "--max-recon-steps",
+            "4",
+        ]
+    )
+    assert custom.scope == ["src/WellUpgradeable.sol"]
+    assert custom.max_tokens == 600_000
+    assert custom.max_recon_steps == 4

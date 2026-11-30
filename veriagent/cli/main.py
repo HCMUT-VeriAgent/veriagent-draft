@@ -22,7 +22,7 @@ from veriagent.llm.client import LLMClient, LlmConfig, LlmProviderFormat
 from veriagent.memory.project_store import DEFAULT_STORE_PATH, ProjectStore
 from veriagent.memory.trace_logger import TraceLogger
 from veriagent.report.generator import ReportGenerator
-from veriagent.schemas import AuditTaskRequest, BudgetConfig, OperationMode
+from veriagent.schemas import AuditPhase, AuditTaskRequest, BudgetConfig, OperationMode
 
 # Approximate USD per 1M tokens (input, output) for cost tracking & --max-cost enforcement.
 # Override via VERIAGENT_INPUT_COST_PER_1M_USD / VERIAGENT_OUTPUT_COST_PER_1M_USD or CLI flags.
@@ -107,6 +107,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     audit.add_argument("--objective", default="Comprehensive smart contract security audit")
     audit.add_argument("--max-steps", type=int, default=80)
+    audit.add_argument(
+        "--max-recon-steps",
+        type=int,
+        default=6,
+        help="Maximum steps allowed in RECON phase before advancing (default: 6)",
+    )
+    audit.add_argument(
+        "--max-tokens",
+        type=int,
+        default=800_000,
+        help="Maximum cumulative LLM tokens per audit session (default: 800000)",
+    )
     audit.add_argument("--max-cost", type=float, default=5.0)
     audit.add_argument("--model", default=os.environ.get("VERIAGENT_MODEL", "gpt-4o"))
     audit.add_argument(
@@ -147,12 +159,19 @@ async def _run_audit_async(args: argparse.Namespace) -> int:
     target_path = Path(args.target).resolve()
     mode = OperationMode.REPL if args.mode == "repl" else OperationMode.AUTONOMOUS
 
+    budget_cfg = BudgetConfig(
+        max_steps=args.max_steps,
+        max_tokens=args.max_tokens,
+        max_cost_usd=args.max_cost,
+    )
+    budget_cfg.max_steps_per_phase[AuditPhase.RECON] = max(1, int(args.max_recon_steps))
+
     request = AuditTaskRequest(
         audit_target=str(target_path),
         scope=list(args.scope),
         objective=args.objective,
         operation_mode=mode,
-        budget_config=BudgetConfig(max_steps=args.max_steps, max_cost_usd=args.max_cost),
+        budget_config=budget_cfg,
     )
 
     # Copy target to isolated `.veriagent/workspaces/<audit_id>/workspace` (ADR D9)
@@ -223,6 +242,8 @@ async def _run_audit_async(args: argparse.Namespace) -> int:
                 store=store,
                 project_id=proj.project_id,
                 approval_policy=policy,
+                workspace_root=workspace,
+                context_manager=ctx_mgr,
             )
             output = await controller.run(request)
             output.execution_summary["workspace_dir"] = str(workspace)

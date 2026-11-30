@@ -111,6 +111,111 @@ def estimate_tokens(text: str) -> int:
     return max(1, (len(text) + 3) // 4)
 
 
+def _normalize_target_token(raw: str) -> str:
+    return raw.replace("\\", "/").strip().lstrip("./").lower()
+
+
+def _location_matches_targets(
+    file_path: str,
+    contract: str | None,
+    function: str | None,
+    hypothesis_id: str,
+    focus_targets: list[str],
+) -> bool:
+    norm_file = _normalize_target_token(file_path)
+    file_base = norm_file.rsplit("/", 1)[-1]
+    file_stem = file_base[:-4] if file_base.endswith(".sol") else file_base
+    norm_contract = (contract or "").strip().lower()
+    norm_fn = (function or "").strip().lower()
+
+    for raw in focus_targets:
+        if hypothesis_id == raw:
+            return True
+        tok = _normalize_target_token(raw)
+        if not tok:
+            continue
+        tok_base = tok.rsplit("/", 1)[-1]
+        tok_stem = tok_base[:-4] if tok_base.endswith(".sol") else tok_base
+        if (
+            norm_file == tok
+            or norm_file.endswith(f"/{tok}")
+            or file_base == tok_base
+            or (norm_contract and norm_contract in {tok, tok_stem})
+            or (norm_fn and norm_fn == tok)
+            or file_stem == tok_stem
+        ):
+            return True
+    return False
+
+
+_ESSENTIAL_OUTPUT_KEYS: frozenset[str] = frozenset(
+    {
+        "status",
+        "file",
+        "relative_path",
+        "contract",
+        "findings",
+        "detectors",
+        "matched_count",
+        "compiled",
+        "passed",
+        "poc_lint_passed",
+        "exit_code",
+        "match_path",
+        "match_test",
+        "poc_path",
+        "resource_uri",
+        "sha256",
+        "error_code",
+        "reverted_at_guard",
+        "guard_proved",
+        "violated",
+        "counterexample",
+    }
+)
+
+
+def _compact_output_data(
+    data: dict[str, Any],
+    *,
+    max_str_chars: int = 800,
+    max_list_items: int = 20,
+) -> dict[str, Any]:
+    """Keep only essential summary/evidence fields and truncate verbose payloads."""
+    compacted: dict[str, Any] = {}
+    for key in sorted(data.keys()):
+        if key not in _ESSENTIAL_OUTPUT_KEYS:
+            continue
+        val = data[key]
+        if isinstance(val, str) and len(val) > max_str_chars:
+            compacted[key] = val[:max_str_chars] + "... [truncated]"
+        elif isinstance(val, list) and len(val) > max_list_items:
+            compacted[key] = [*val[:max_list_items], f"... (+{len(val) - max_list_items} more)"]
+        else:
+            compacted[key] = val
+    return compacted
+
+
+def _truncate_oversized_entry(
+    entry: dict[str, Any],
+    *,
+    max_str_chars: int = 6000,
+) -> dict[str, Any]:
+    """Bound oversized raw string fields in a history entry without dropping core fields."""
+    cloned = dict(entry)
+    out_data = cloned.get("output_data")
+    if not isinstance(out_data, dict):
+        return cloned
+    trimmed: dict[str, Any] = {}
+    for key, val in out_data.items():
+        if isinstance(val, str) and len(val) > max_str_chars:
+            trimmed[key] = val[:max_str_chars] + "... [truncated]"
+        else:
+            trimmed[key] = val
+    cloned["output_data"] = trimmed
+    return cloned
+
+
 def normalize_tool_schema(schema: dict[str, Any]) -> dict[str, Any]:
     """Normalize MCP JSON Schema into a portable provider-compatible function schema."""
     normalized = copy.deepcopy(schema) if schema else {}
@@ -217,14 +322,16 @@ class ContextManager:
             },
         )
         if request.focus_targets:
-            focus_set = set(request.focus_targets)
             focused = [
                 h
                 for h in active_hyps
-                if h.hypothesis_id in focus_set
-                or h.target_location.file in focus_set
-                or (h.target_location.contract and h.target_location.contract in focus_set)
-                or (h.target_location.function and h.target_location.function in focus_set)
+                if _location_matches_targets(
+                    h.target_location.file,
+                    h.target_location.contract,
+                    h.target_location.function,
+                    h.hypothesis_id,
+                    request.focus_targets,
+                )
             ]
             if focused:
                 active_hyps = focused
@@ -259,7 +366,7 @@ class ContextManager:
                     out_data.get("findings") or out_data.get("detectors")
                 )
                 if is_recent or has_findings:
-                    history.append(dict(entry))
+                    history.append(_truncate_oversized_entry(entry))
                 else:
                     history.append(
                         {
@@ -291,6 +398,31 @@ class ContextManager:
         )
         return self._fit_to_token_budget(audit_ctx)
 
+    def compact_history_on_phase_transition(
+        self,
+        audit_id: str,
+        *,
+        previous_phase: AuditPhase,
+        new_phase: AuditPhase,
+    ) -> int:
+        """Compact bulky tool outputs from prior phases while preserving findings/evidence."""
+        if previous_phase == new_phase:
+            return 0
+        entries = self._history.get(audit_id)
+        if not entries:
+            return 0
+        compacted_count = 0
+        for entry in entries:
+            out_data = entry.get("output_data")
+            if not isinstance(out_data, dict) or not out_data:
+                continue
+            compact = _compact_output_data(out_data)
+            if compact != out_data:
+                entry["output_data"] = compact
+                entry["summary"] = str(entry.get("summary", ""))[:200]
+                compacted_count += 1
+        return compacted_count
+
     def _fit_to_token_budget(self, audit_ctx: AuditContext) -> AuditContext:
         """Deterministically compress AuditContext to stay within max_context_tokens."""
 
@@ -298,6 +430,17 @@ class ContextManager:
             return estimate_tokens(audit_ctx.model_dump_json())
 
         tokens = _measure()
+
+        # 0. Compact bulky `output_data` in older history entries before dropping them
+        if tokens > self._max_context_tokens:
+            for entry in audit_ctx.execution_history[:-1]:
+                if tokens <= self._max_context_tokens:
+                    break
+                out_data = entry.get("output_data")
+                if isinstance(out_data, dict) and out_data:
+                    entry["output_data"] = _compact_output_data(out_data, max_str_chars=400)
+                    entry["summary"] = str(entry.get("summary", ""))[:160]
+                    tokens = _measure()
 
         # 1. Drop oldest execution_history entries first (keep at least the newest entry)
         while tokens > self._max_context_tokens and len(audit_ctx.execution_history) > 1:

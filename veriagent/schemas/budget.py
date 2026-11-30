@@ -43,14 +43,14 @@ class BudgetConfig(BaseModel):
     max_steps_per_phase: dict[AuditPhase, int] = Field(
         default_factory=lambda: {
             AuditPhase.SCOPING: 10,
-            AuditPhase.RECON: 15,
+            AuditPhase.RECON: 6,
             AuditPhase.HYPOTHESIS: 15,
             AuditPhase.VERIFY: 40,
             AuditPhase.REPORT: 5,
         }
     )
     max_duration_s: int = Field(default=900, ge=1)
-    max_tokens: int = Field(default=200_000, ge=1000)
+    max_tokens: int = Field(default=800_000, ge=1000)
     max_cost_usd: float = Field(default=5.0, gt=0.0)
     max_plan_retries: int = Field(default=3, ge=0)
     max_poc_repairs: int = Field(default=3, ge=0)

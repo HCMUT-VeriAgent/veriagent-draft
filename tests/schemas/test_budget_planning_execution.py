@@ -19,6 +19,8 @@ from veriagent.schemas import (
 
 def test_budget_config_defaults_and_validation() -> None:
     cfg = BudgetConfig()
+    assert cfg.max_tokens == 800_000
+    assert cfg.max_steps_per_phase[AuditPhase.RECON] == 6
     assert cfg.max_poc_repairs == 3
     assert cfg.max_hypotheses_verified >= 1
 

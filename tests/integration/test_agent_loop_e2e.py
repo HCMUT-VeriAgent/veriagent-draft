@@ -588,3 +588,160 @@ async def test_scoping_auto_advances_on_text_only_and_verify_nudges_readonly_loo
             "gamma.create_test",
             "request_phase_transition",
         ]
+
+
+async def test_recon_step_cap_compacts_history_and_scope_prioritizes_targets(
+    tmp_path: Path,
+) -> None:
+    """Verify RECON cap advances to HYPOTHESIS and --scope prioritizes matching targets."""
+    from veriagent.schemas import VulnerabilityHypothesis, VulnerabilityType
+
+    specs = _e2e_specs()
+    hub = _ScriptedMcpHub(specs)
+
+    class _ScopeReasoning:
+        def __init__(self) -> None:
+            self.seen_prompts: list[str] = []
+            self.turn = 0
+
+        async def generate_with_tools(
+            self,
+            system_prompt: str,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]],
+        ) -> dict[str, Any]:
+            self.turn += 1
+            prompt = str(messages[0]["content"])
+            self.seen_prompts.append(prompt)
+            usage = {"input_tokens": 50, "output_tokens": 20, "total_tokens": 70, "cost_usd": 0.001}
+
+            if "Current Phase: SCOPING" in prompt:
+                return {
+                    "text": "Scope target",
+                    "tool_calls": [
+                        {
+                            "id": f"s-{self.turn}",
+                            "name": "alpha.scope",
+                            "arguments": {"file": "src/WellUpgradeable.sol"},
+                        },
+                        {
+                            "id": f"st-{self.turn}",
+                            "name": "request_phase_transition",
+                            "arguments": {"target_phase": "RECON", "rationale": "Scoped"},
+                        },
+                    ],
+                    "usage": usage,
+                }
+
+            if "Current Phase: RECON" in prompt:
+                # Repeatedly call alpha.map with distinct files to hit the RECON step cap of 2
+                return {
+                    "text": "Recon step",
+                    "tool_calls": [
+                        {
+                            "id": f"r-{self.turn}",
+                            "name": "alpha.map",
+                            "arguments": {"file": f"src/File{self.turn}.sol"},
+                        }
+                    ],
+                    "usage": usage,
+                }
+
+            if "Current Phase: HYPOTHESIS" in prompt:
+                return {
+                    "text": "Move to VERIFY",
+                    "tool_calls": [
+                        {
+                            "id": f"ht-{self.turn}",
+                            "name": "request_phase_transition",
+                            "arguments": {"target_phase": "VERIFY", "rationale": "Ready"},
+                        }
+                    ],
+                    "usage": usage,
+                }
+
+            return {
+                "text": "Stop",
+                "tool_calls": [
+                    {
+                        "id": f"v-{self.turn}",
+                        "name": "request_phase_transition",
+                        "arguments": {"target_phase": "REPORT", "rationale": "Done"},
+                    }
+                ],
+                "usage": usage,
+            }
+
+    reasoning = _ScopeReasoning()
+    with ProjectStore(tmp_path / "store.sqlite") as store:
+        proj = store.get_or_create_project(tmp_path)
+        # Seed two OPEN hypotheses: out-of-scope Well.sol FIRST, in-scope WellUpgradeable.sol SECOND
+        hyp_parent = store.save_hypothesis(
+            proj.project_id,
+            "AUD-SCOPE",
+            VulnerabilityHypothesis(
+                vulnerability_type=VulnerabilityType.LOGIC_ERROR,
+                target_location=CodeLocation(
+                    file="src/Well.sol", contract="Well", function="swapFrom"
+                ),
+                trigger_condition="Parent contract issue",
+            ),
+        )
+        hyp_scoped = store.save_hypothesis(
+            proj.project_id,
+            "AUD-SCOPE",
+            VulnerabilityHypothesis(
+                vulnerability_type=VulnerabilityType.ACCESS_CONTROL,
+                target_location=CodeLocation(
+                    file="src/WellUpgradeable.sol",
+                    contract="WellUpgradeable",
+                    function="init",
+                ),
+                trigger_condition="Unprotected initializer in upgradeable well",
+            ),
+        )
+
+        gate = CoverageGate(hub, store, proj.project_id)
+        orch = Orchestrator(hub, store, proj.project_id, coverage_gate=gate)
+        ctx_mgr = ContextManager(hub, store, proj.project_id)
+        planner = Planner(reasoning, ctx_mgr, hub)
+        loop = AgentLoop(
+            planner=planner,
+            orchestrator=orch,
+            coverage_gate=gate,
+            verdict_engine=VerdictEngine(),
+            context_manager=ctx_mgr,
+            catalog=hub,
+            store=store,
+            project_id=proj.project_id,
+            approval_policy=AutonomousPolicy(),
+        )
+
+        # 1. Verify _select_active_hypothesis picks in-scope WellUpgradeable.sol BEFORE Well.sol
+        selected = loop._select_active_hypothesis(
+            BudgetConfig(),
+            None,
+            audit_id="AUD-SCOPE",
+            scope=["src/WellUpgradeable.sol"],
+        )
+        assert selected is not None
+        assert selected.hypothesis_id == hyp_scoped.hypothesis_id
+        assert selected.hypothesis_id != hyp_parent.hypothesis_id
+
+        # 2. Verify RECON cap=2 stops RECON at 2 steps, advances to HYPOTHESIS, and injects scope
+        budget = BudgetConfig(max_steps=20, max_tokens=600_000)
+        budget.max_steps_per_phase[AuditPhase.RECON] = 2
+        out = await loop.start_audit(
+            AuditTaskRequest(
+                audit_id="AUD-SCOPE-CAP",
+                audit_target=str(tmp_path),
+                scope=["src/WellUpgradeable.sol"],
+                budget_config=budget,
+            )
+        )
+        assert out.execution_summary["phase_steps"].get("RECON") == 2
+        assert any(
+            "Target Scope (STRICT PRIORITY): src/WellUpgradeable.sol" in p
+            for p in reasoning.seen_prompts
+        )
+        assert any("Phase RECON step cap (2) reached" in p for p in reasoning.seen_prompts)

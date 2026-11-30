@@ -12,3 +12,9 @@ Execute every audit through the structured 5-phase state machine:
    - Plans in `HYPOTHESIS` and `VERIFY` are capped at **at most 3 steps** and re-plan immediately after any state-mutating tool or step failure.
    - Never skip a verification tool yourself; if a tool does not apply, call it so the MCP server returns `not_applicable` with a technical reason.
 5. **REPORT:** Code promotes verified hypotheses into `AuditFinding` objects and exports JSON/Markdown reports.
+
+## Scope Priority Rules (When `--scope` Is Specified)
+When target scope file(s) or contract(s) are explicitly specified:
+- **SCOPING & RECON:** Read all in-scope files completely **first** before inspecting any other files. Keep reconnaissance focused on the in-scope files and direct dependencies; avoid reading unrelated contracts across the repository.
+- **HYPOTHESIS:** Prioritize proposing concrete vulnerability hypotheses targeting the in-scope files first. Only inspect parent/base or referenced contracts minimally when required to trace inherited state, modifiers, or external calls.
+- **VERIFY:** Prioritize verifying and writing PoCs for in-scope hypotheses first before touching out-of-scope targets.

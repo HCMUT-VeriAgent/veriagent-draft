@@ -100,9 +100,11 @@ class Planner:
         if callable(set_ctx):
             set_ctx(audit_id=request.audit_id, phase=request.phase.value, step_id=None)
 
+        scope_directive = self._build_scope_directive(request.phase, request.scope)
         user_prompt = (
             f"Current Phase: {request.phase.value}\n"
-            f"Objective: {request.objective}\n\n"
+            f"Objective: {request.objective}\n"
+            f"{scope_directive}\n"
             f"{assembled.dynamic_context_message}\n\n"
             "Select the next tool call(s) or internal meta-tools (`propose_hypotheses`, "
             "`request_phase_transition`) appropriate for this phase."
@@ -140,7 +142,8 @@ class Planner:
                             "role": "user",
                             "content": (
                                 f"Current Phase: {request.phase.value}\n"
-                                f"Objective: {request.objective}\n\n"
+                                f"Objective: {request.objective}\n"
+                                f"{scope_directive}\n"
                                 f"{assembled.dynamic_context_message}"
                             ),
                         }
@@ -196,6 +199,29 @@ class Planner:
             hypothesis_proposals=[],
             transition_hint=False,
         )
+
+    @staticmethod
+    def _build_scope_directive(phase: AuditPhase, scope: list[str]) -> str:
+        if not scope:
+            return ""
+        joined = ", ".join(scope)
+        if phase in {AuditPhase.SCOPING, AuditPhase.RECON}:
+            guidance = (
+                "Read all in-scope files completely FIRST before inspecting other files. "
+                "Keep reconnaissance strictly focused on these files and only read parent/base "
+                "contracts minimally when required for inheritance or call tracing."
+            )
+        elif phase == AuditPhase.HYPOTHESIS:
+            guidance = (
+                "Prioritize proposing vulnerability hypotheses specifically for the in-scope "
+                "files FIRST; only inspect inherited/related contracts minimally when needed."
+            )
+        else:
+            guidance = (
+                "Prioritize verifying and building PoCs for hypotheses targeting the in-scope "
+                "files FIRST before out-of-scope targets."
+            )
+        return f"Target Scope (STRICT PRIORITY): {joined}\nScope Rule: {guidance}\n"
 
     def _validate_response(
         self,

@@ -277,3 +277,57 @@ async def test_token_budget_compression_and_update_context(tmp_path: Path) -> No
         assert ctx.estimated_tokens <= 1200
         # Active hypothesis persisted by update_context is preserved even after compression
         assert len(ctx.active_hypotheses) == 1
+
+
+async def test_phase_transition_compaction_strips_bulky_outputs_and_keeps_findings(
+    tmp_path: Path,
+) -> None:
+    with ProjectStore(tmp_path / "store.sqlite") as store:
+        proj = store.get_or_create_project(tmp_path)
+        cm = ContextManager(_FakeCatalog(_sample_tools()), store, proj.project_id)
+
+        # Record a bulky file-read entry and a static-findings entry during RECON
+        await cm.update_context(
+            ContextUpdateRequest(
+                audit_id="AUD-COMPACT",
+                step_id="STP-1",
+                execution_result=ExecutionResult(
+                    execution_id="EXE-1",
+                    step_id="STP-1",
+                    tool_name="alpha.inspect",
+                    status=ToolRunStatus.OK,
+                    tool_run=ToolRun(
+                        server="alpha",
+                        tool="inspect",
+                        args_hash="h1",
+                        status=ToolRunStatus.OK,
+                        summary="Read large file",
+                    ),
+                    output=None,
+                ),
+            )
+        )
+        cm._history["AUD-COMPACT"][-1]["output_data"] = {
+            "file": "src/WellUpgradeable.sol",
+            "content": "contract WellUpgradeable { " + "X" * 10_000 + " }",
+            "stdout": "verbose compiler log " * 300,
+            "findings": [{"detector": "unprotected-upgrade", "line": 42}],
+            "resource_uri": "veriagent://runs/RUN-1/out.json",
+        }
+
+        compacted = cm.compact_history_on_phase_transition(
+            "AUD-COMPACT",
+            previous_phase=AuditPhase.RECON,
+            new_phase=AuditPhase.HYPOTHESIS,
+        )
+        assert compacted == 1
+
+        ctx = await cm.get_context(
+            ContextRequest(audit_id="AUD-COMPACT", current_phase=AuditPhase.HYPOTHESIS)
+        )
+        out_data = ctx.execution_history[0]["output_data"]
+        assert "content" not in out_data
+        assert "stdout" not in out_data
+        assert out_data["file"] == "src/WellUpgradeable.sol"
+        assert out_data["findings"][0]["detector"] == "unprotected-upgrade"
+        assert out_data["resource_uri"] == "veriagent://runs/RUN-1/out.json"

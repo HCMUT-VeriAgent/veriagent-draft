@@ -12,7 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from veriagent.core.context_manager import ContextManager
+from veriagent.core.context_manager import ContextManager, _location_matches_targets
 from veriagent.core.coverage_gate import CoverageGate
 from veriagent.core.interfaces import IApprovalPolicy, IPlanning, IToolCatalog
 from veriagent.core.orchestrator import Orchestrator
@@ -255,6 +255,8 @@ class AgentLoop:
         budget = request.budget_config
         feedback: str | None = None
         consecutive_noops = 0
+        consecutive_denials = 0
+        max_denials = max(budget.max_plan_retries, 1)
 
         while self._state.current_phase != AuditPhase.REPORT:
             exhausted = self._budget_exhausted_reason(budget, started_at)
@@ -277,10 +279,22 @@ class AgentLoop:
                         status=SessionStatus.PARTIAL_STOPPED,
                         termination_reason=reason,
                     )
-                self._state.current_phase = _NEXT_PHASE[cur_phase]
+                next_phase = _NEXT_PHASE[cur_phase]
+                self._state.current_phase = next_phase
+                self._verify_non_poc_steps = 0
+                self._context_manager.compact_history_on_phase_transition(
+                    request.audit_id,
+                    previous_phase=cur_phase,
+                    new_phase=next_phase,
+                )
+                scope_note = (
+                    f" Focus strictly on in-scope targets: {', '.join(request.scope)}."
+                    if request.scope
+                    else ""
+                )
                 feedback = (
-                    f"Phase {cur_phase.value} step cap reached; "
-                    f"advanced to {self._state.current_phase.value}."
+                    f"Phase {cur_phase.value} step cap ({phase_limit}) reached; "
+                    f"advanced to {next_phase.value}.{scope_note}"
                 )
                 consecutive_noops = 0
                 continue
@@ -293,6 +307,19 @@ class AgentLoop:
                 execution_feedback=feedback,
             )
             feedback = outcome.feedback
+
+            if outcome.denied:
+                consecutive_denials += 1
+                if consecutive_denials >= max_denials:
+                    reason = "DENIED_REPLAN_LIMIT"
+                    self._mark_remaining_unverified(reason)
+                    return self.finalize_report(
+                        request.audit_id,
+                        status=SessionStatus.PARTIAL_STOPPED,
+                        termination_reason=reason,
+                    )
+            else:
+                consecutive_denials = 0
 
             if (
                 outcome.steps_executed == 0
@@ -318,30 +345,70 @@ class AgentLoop:
             termination_reason="Completed all 5 audit phases",
         )
 
+    @staticmethod
+    def _prioritize_by_scope(
+        hypotheses: list[VulnerabilityHypothesis],
+        scope: list[str] | None,
+    ) -> list[VulnerabilityHypothesis]:
+        if not scope or len(hypotheses) <= 1:
+            return hypotheses
+        in_scope = [
+            h
+            for h in hypotheses
+            if _location_matches_targets(
+                h.target_location.file,
+                h.target_location.contract,
+                h.target_location.function,
+                h.hypothesis_id,
+                scope,
+            )
+        ]
+        if not in_scope:
+            return hypotheses
+        in_scope_ids = {h.hypothesis_id for h in in_scope}
+        out_of_scope = [h for h in hypotheses if h.hypothesis_id not in in_scope_ids]
+        return in_scope + out_of_scope
+
     def _select_active_hypothesis(
         self,
         budget: BudgetConfig,
         focus_hypothesis_id: str | None,
+        *,
+        audit_id: str | None = None,
+        scope: list[str] | None = None,
     ) -> VulnerabilityHypothesis | None:
         if focus_hypothesis_id is not None:
             hyp = self._store.get_hypothesis(focus_hypothesis_id)
             if hyp is None:
                 return None
-            if hyp.status in {HypothesisStatus.OPEN, HypothesisStatus.STALE}:
+            if hyp.status == HypothesisStatus.STALE:
+                return self._store.update_hypothesis_status(
+                    hyp.hypothesis_id,
+                    HypothesisStatus.IN_PROGRESS,
+                    unverified_reason="REVERIFY_AFTER_STALE",
+                    audit_id=audit_id,
+                )
+            if hyp.status == HypothesisStatus.OPEN:
                 return self._store.update_hypothesis_status(
                     hyp.hypothesis_id,
                     HypothesisStatus.IN_PROGRESS,
                 )
             return hyp
 
-        in_prog = self._store.list_hypotheses(
-            self._project_id,
-            statuses={HypothesisStatus.IN_PROGRESS},
+        in_prog = self._prioritize_by_scope(
+            self._store.list_hypotheses(
+                self._project_id,
+                statuses={HypothesisStatus.IN_PROGRESS},
+            ),
+            scope,
         )
         if in_prog:
             return in_prog[0]
 
-        pending = self._store.get_hypotheses_requiring_verification(self._project_id)
+        pending = self._prioritize_by_scope(
+            self._store.get_hypotheses_requiring_verification(self._project_id),
+            scope,
+        )
         if not pending:
             return None
 
@@ -350,6 +417,13 @@ class AgentLoop:
             return None
 
         chosen = pending[0]
+        if chosen.status == HypothesisStatus.STALE:
+            return self._store.update_hypothesis_status(
+                chosen.hypothesis_id,
+                HypothesisStatus.IN_PROGRESS,
+                unverified_reason="REVERIFY_AFTER_STALE",
+                audit_id=audit_id,
+            )
         return self._store.update_hypothesis_status(
             chosen.hypothesis_id,
             HypothesisStatus.IN_PROGRESS,
@@ -371,7 +445,9 @@ class AgentLoop:
         active_hyp: VulnerabilityHypothesis | None = None
 
         if cur_phase == AuditPhase.VERIFY:
-            active_hyp = self._select_active_hypothesis(budget, focus_hypothesis_id)
+            active_hyp = self._select_active_hypothesis(
+                budget, focus_hypothesis_id, audit_id=audit_id, scope=scope
+            )
 
         self._state.loop_stage = LoopStage.PLANNING
         plan_ctx: dict[str, Any] = {}
@@ -436,6 +512,11 @@ class AgentLoop:
                 and "Empty tool_calls" in planner_out.reasoning_thought
             ):
                 self._state.current_phase = AuditPhase.RECON
+                self._context_manager.compact_history_on_phase_transition(
+                    audit_id,
+                    previous_phase=cur_phase,
+                    new_phase=AuditPhase.RECON,
+                )
                 return TurnOutcome(
                     phase=cur_phase,
                     steps_executed=0,
@@ -626,11 +707,20 @@ class AgentLoop:
             if refreshed is not None and refreshed.status == HypothesisStatus.IN_PROGRESS:
                 cov = await self._coverage_gate.check(refreshed.hypothesis_id)
                 if cov.complete:
+                    scoped_aid = (
+                        self._store.get_hypothesis_audit_id(refreshed.hypothesis_id)
+                        if refreshed.unverified_reason == "REVERIFY_AFTER_STALE"
+                        else None
+                    )
                     runs = self._store.list_tool_runs(
                         self._project_id,
+                        audit_id=scoped_aid,
                         hypothesis_id=refreshed.hypothesis_id,
                     )
-                    evs = self._store.list_evidence_for_hypothesis(refreshed.hypothesis_id)
+                    evs = self._store.list_evidence_for_hypothesis(
+                        refreshed.hypothesis_id,
+                        audit_id=scoped_aid,
+                    )
                     verdict = self._verdict_engine.evaluate(refreshed, cov, runs, evs)
                     self._store.update_hypothesis_status(
                         refreshed.hypothesis_id,
@@ -641,6 +731,7 @@ class AgentLoop:
                             if verdict.status != HypothesisStatus.UNVERIFIED
                             else verdict.reason
                         ),
+                        clear_unverified_reason=(verdict.status != HypothesisStatus.UNVERIFIED),
                     )
                     self._verdicts[refreshed.hypothesis_id] = verdict
                     self._verified_count += 1
@@ -670,6 +761,11 @@ class AgentLoop:
             if transitioned_to is not None:
                 self._state.current_phase = transitioned_to
                 self._verify_non_poc_steps = 0
+                self._context_manager.compact_history_on_phase_transition(
+                    audit_id,
+                    previous_phase=cur_phase,
+                    new_phase=transitioned_to,
+                )
 
         return TurnOutcome(
             phase=cur_phase,
@@ -795,7 +891,8 @@ class AgentLoop:
         all_hyps = self._store.list_hypotheses(self._project_id)
 
         for hyp in all_hyps:
-            if hyp.hypothesis_id in existing_findings:
+            existing = existing_findings.get(hyp.hypothesis_id)
+            if existing is not None and hyp.hypothesis_id not in self._verdicts:
                 continue
             if hyp.status not in {HypothesisStatus.CONFIRMED, HypothesisStatus.UNVERIFIED}:
                 continue
@@ -819,6 +916,8 @@ class AgentLoop:
                     f"{hyp.target_location.file} ({hyp.target_location.function or 'contract'})."
                 ),
             )
+            if existing is not None:
+                finding = finding.model_copy(update={"finding_id": existing.finding_id})
             self._store.save_finding(self._project_id, audit_id, finding)
 
         findings: list[AuditFinding] = self._store.list_findings(self._project_id)
