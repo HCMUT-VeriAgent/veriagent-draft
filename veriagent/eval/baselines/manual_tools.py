@@ -13,6 +13,7 @@ from veriagent.eval.datasets.loaders import normalize_category
 from veriagent.eval.datasets.schemas import BenchmarkCase
 from veriagent.eval.matcher import PredictedFinding
 from veriagent.schemas import (
+    AuditPhase,
     CodeLocation,
     ExecutionResult,
     ToolCapability,
@@ -30,11 +31,50 @@ def _build_dynamic_args(spec: ToolSpec, target_path: str) -> dict[str, Any]:
     if not isinstance(props, dict):
         return {}
     args: dict[str, Any] = {}
-    for key in ("target", "path", "project_root", "file_path", "contract_path"):
+    for key in ("target_path", "target", "path", "project_root", "file_path", "contract_path"):
         if key in props:
             args[key] = target_path
             break
     return args
+
+
+def _has_all_required_args(spec: ToolSpec, args: dict[str, Any]) -> bool:
+    required = spec.input_schema.get("required")
+    if not isinstance(required, list):
+        return True
+    return all(str(req) in args for req in required)
+
+
+def _is_eligible_manual_tool(spec: ToolSpec) -> bool:
+    if not spec.read_only_hint or spec.meta.capability not in _TARGET_CAPABILITIES:
+        return False
+    if spec.meta.capability == ToolCapability.STATIC:
+        return AuditPhase.RECON in spec.meta.phases
+    return True
+
+
+def _extract_int_line_bounds(
+    item: dict[str, Any],
+    loc_obj: dict[str, Any] | None,
+) -> tuple[int | None, int | None]:
+    raw_lines = (loc_obj.get("lines") if loc_obj else None) or item.get("lines")
+    if isinstance(raw_lines, list):
+        int_lines = sorted(int(x) for x in raw_lines if isinstance(x, int) and x >= 1)
+        if int_lines:
+            return int_lines[0], int_lines[-1]
+
+    raw_start = (
+        (loc_obj.get("line_start") if loc_obj else None)
+        or (loc_obj.get("line") if loc_obj else None)
+        or item.get("line_start")
+        or item.get("line")
+    )
+    raw_end = (loc_obj.get("line_end") if loc_obj else None) or item.get("line_end") or raw_start
+    start_val = int(raw_start) if isinstance(raw_start, int) and raw_start >= 1 else None
+    end_val = int(raw_end) if isinstance(raw_end, int) and raw_end >= 1 else start_val
+    if start_val is not None and end_val is not None and end_val < start_val:
+        end_val = start_val
+    return start_val, end_val
 
 
 def _extract_predictions_from_result(
@@ -53,6 +93,7 @@ def _extract_predictions_from_result(
         raw_cat = str(
             ev.content.get("vulnerability_type")
             or ev.content.get("category")
+            or ev.content.get("detector")
             or ev.content.get("check")
             or "logic_error"
         )
@@ -63,7 +104,12 @@ def _extract_predictions_from_result(
                 location=ev.location,
                 verification_level=VerificationLevel.L1,
                 status=None,
-                title=str(ev.content.get("title") or ev.content.get("check") or raw_cat),
+                title=str(
+                    ev.content.get("title")
+                    or ev.content.get("detector")
+                    or ev.content.get("check")
+                    or raw_cat
+                ),
             )
         )
 
@@ -83,22 +129,34 @@ def _extract_predictions_from_result(
                 raw_cat = str(
                     item.get("vulnerability_type")
                     or item.get("category")
+                    or item.get("detector")
+                    or item.get("template_id")
                     or item.get("check")
                     or item.get("type")
+                    or item.get("title")
                     or "logic_error"
                 )
-                line_start = item.get("line_start") or item.get("line")
-                line_end = item.get("line_end") or line_start
+                loc_raw = item.get("location")
+                loc_obj = loc_raw if isinstance(loc_raw, dict) else None
+                file_val = str(
+                    (loc_obj.get("file") if loc_obj else None)
+                    or item.get("file")
+                    or item.get("filename")
+                    or default_file
+                )
+                contract_val = (loc_obj.get("contract") if loc_obj else None) or item.get(
+                    "contract"
+                )
+                function_val = (loc_obj.get("function") if loc_obj else None) or item.get(
+                    "function"
+                )
+                line_start, line_end = _extract_int_line_bounds(item, loc_obj)
                 loc = CodeLocation(
-                    file=str(item.get("file") or item.get("filename") or default_file),
-                    contract=item.get("contract"),
-                    function=item.get("function"),
-                    line_start=(
-                        int(line_start) if isinstance(line_start, int) and line_start >= 1 else None
-                    ),
-                    line_end=(
-                        int(line_end) if isinstance(line_end, int) and line_end >= 1 else None
-                    ),
+                    file=file_val,
+                    contract=str(contract_val) if contract_val else None,
+                    function=str(function_val) if function_val else None,
+                    line_start=line_start,
+                    line_end=line_end,
                 )
                 predictions.append(
                     PredictedFinding(
@@ -107,7 +165,12 @@ def _extract_predictions_from_result(
                         location=loc,
                         verification_level=VerificationLevel.L1,
                         status=None,
-                        title=str(item.get("title") or item.get("check") or raw_cat),
+                        title=str(
+                            item.get("title")
+                            or item.get("detector")
+                            or item.get("check")
+                            or raw_cat
+                        ),
                     )
                 )
 
@@ -153,11 +216,7 @@ class ManualToolsBaseline:
         started = time.perf_counter()
         all_specs = await self._hub.list_tools()
         selected_specs = sorted(
-            (
-                spec
-                for spec in all_specs
-                if spec.meta.capability in _TARGET_CAPABILITIES and spec.read_only_hint
-            ),
+            (spec for spec in all_specs if _is_eligible_manual_tool(spec)),
             key=lambda spec: (spec.meta.stage, spec.full_name),
         )
 
@@ -171,6 +230,9 @@ class ManualToolsBaseline:
 
         for spec in selected_specs:
             args = _build_dynamic_args(spec, case.target_path)
+            if not _has_all_required_args(spec, args):
+                limitations.append(f"Skipped {spec.full_name}: unsatisfied required parameters")
+                continue
             result = await self._hub.call_tool(spec.full_name, args)
             tool_calls += 1
             extracted = _extract_predictions_from_result(

@@ -400,3 +400,178 @@ async def test_metrics_ablation_min_runs_and_repeated_eval(tmp_path: Path) -> No
     assert "`veriagent`" in table
     assert "`chat_only`" in table
     assert "±" in table
+
+
+@pytest.mark.asyncio
+async def test_manual_tools_baseline_target_path_nested_location_and_recon_filtering(
+    tmp_path: Path,
+) -> None:
+    """Verify target_path args, nested location/detector parsing, and VERIFY query skipping."""
+    case = _make_sample_case(tmp_path)
+
+    class _RealisticStaticHub:
+        def __init__(self) -> None:
+            self.called_tools: list[tuple[str, dict[str, Any]]] = []
+            self._specs = [
+                ToolSpec(
+                    server="slither",
+                    name="run_detectors",
+                    full_name="slither.run_detectors",
+                    description="Project-level Slither detectors",
+                    input_schema={
+                        "type": "object",
+                        "properties": {"target_path": {"type": "string"}},
+                    },
+                    read_only_hint=True,
+                    meta=ToolMeta(
+                        phases=[AuditPhase.RECON],
+                        capability=ToolCapability.STATIC,
+                        stage=2,
+                    ),
+                ),
+                ToolSpec(
+                    server="slither",
+                    name="query_findings",
+                    full_name="slither.query_findings",
+                    description="Hypothesis-level Slither query (must be skipped)",
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "target_path": {"type": "string"},
+                            "file": {"type": "string"},
+                        },
+                        "required": ["target_path", "file"],
+                    },
+                    read_only_hint=True,
+                    meta=ToolMeta(
+                        phases=[AuditPhase.VERIFY],
+                        capability=ToolCapability.STATIC,
+                        stage=2,
+                    ),
+                ),
+                ToolSpec(
+                    server="w3goaudit",
+                    name="run_scan",
+                    full_name="w3goaudit.run_scan",
+                    description="Project-level W3GoAudit scan",
+                    input_schema={
+                        "type": "object",
+                        "properties": {"target_path": {"type": "string"}},
+                    },
+                    read_only_hint=True,
+                    meta=ToolMeta(
+                        phases=[AuditPhase.RECON],
+                        capability=ToolCapability.STATIC,
+                        stage=2,
+                    ),
+                ),
+                ToolSpec(
+                    server="w3goaudit",
+                    name="query_findings",
+                    full_name="w3goaudit.query_findings",
+                    description="Hypothesis-level W3GoAudit query (must be skipped)",
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "target_path": {"type": "string"},
+                            "file": {"type": "string"},
+                        },
+                        "required": ["target_path", "file"],
+                    },
+                    read_only_hint=True,
+                    meta=ToolMeta(
+                        phases=[AuditPhase.VERIFY],
+                        capability=ToolCapability.STATIC,
+                        stage=2,
+                    ),
+                ),
+            ]
+
+        async def list_tools(self, phase: AuditPhase | None = None) -> list[ToolSpec]:
+            if phase is None:
+                return list(self._specs)
+            return [s for s in self._specs if phase in s.meta.phases]
+
+        async def get_tool(self, full_name: str) -> ToolSpec | None:
+            return next((s for s in self._specs if s.full_name == full_name), None)
+
+        async def initialize_server(self, server_name: str) -> str:
+            return "1.0.0"
+
+        async def read_resource(self, server_name: str, uri: str) -> str:
+            return ""
+
+        async def close_all(self) -> None:
+            return None
+
+        async def call_tool(
+            self,
+            full_name: str,
+            arguments: dict[str, Any],
+            *,
+            hypothesis_id: str | None = None,
+            workspace_epoch: int = 0,
+            timeout_override_s: float | None = None,
+        ) -> ExecutionResult:
+            self.called_tools.append((full_name, dict(arguments)))
+            if full_name == "slither.run_detectors":
+                findings = [
+                    {
+                        "detector": "reentrancy-eth",
+                        "impact": "High",
+                        "location": {
+                            "file": "src/Vault.sol",
+                            "contract": "Vault",
+                            "function": "withdraw",
+                            "lines": [12, 18],
+                        },
+                    }
+                ]
+            else:
+                findings = [
+                    {
+                        "detector": "MEDIUM-UNCHECKED-LOWLEVEL-CALL",
+                        "title": "Unchecked low-level call return value",
+                        "impact": "Medium",
+                        "location": {
+                            "file": "src/Vault.sol",
+                            "contract": "Vault",
+                            "function": "withdraw",
+                            "lines": [19, 19],
+                        },
+                    }
+                ]
+            return ExecutionResult(
+                execution_id=f"exec_{len(self.called_tools)}",
+                step_id="stp_1",
+                tool_name=full_name,
+                status=ToolRunStatus.OK,
+                output=ToolOutput(data={"status": "ok", "findings": findings}),
+            )
+
+    hub = _RealisticStaticHub()
+    baseline = ManualToolsBaseline(hub)
+    res = await baseline.run_case(case, run_index=0)
+
+    assert [name for name, _ in hub.called_tools] == [
+        "slither.run_detectors",
+        "w3goaudit.run_scan",
+    ]
+    assert all(args == {"target_path": case.target_path} for _, args in hub.called_tools)
+    assert len(res.predictions) == 2
+
+    by_type = {p.vulnerability_type: p for p in res.predictions}
+    assert VulnerabilityType.REENTRANCY in by_type
+    assert VulnerabilityType.UNCHECKED_LOW_LEVEL_CALL in by_type
+
+    reent = by_type[VulnerabilityType.REENTRANCY]
+    assert reent.location.file == "src/Vault.sol"
+    assert reent.location.contract == "Vault"
+    assert reent.location.function == "withdraw"
+    assert reent.location.line_start == 12
+    assert reent.location.line_end == 18
+
+    unchecked = by_type[VulnerabilityType.UNCHECKED_LOW_LEVEL_CALL]
+    assert unchecked.location.file == "src/Vault.sol"
+    assert unchecked.location.line_start == 19
+    assert unchecked.location.line_end == 19
