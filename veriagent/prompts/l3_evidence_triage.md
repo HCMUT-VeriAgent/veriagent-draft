@@ -10,6 +10,8 @@ When authoring dynamic exploit tests for verification:
 - Never use `vm.store`, `vm.etch`, or `vm.ffi`.
 - Never use `vm.prank` / `vm.startPrank` to impersonate privileged roles (`owner`, `admin`, `governance`, `timelock`, `guardian`) during exploit steps unless privilege escalation was genuinely achieved earlier in the exploit.
 - Always invoke real functions on the target contract and assert measurable violations on target contract state or balances (no tautological assertions).
+- **Never write an inverted/defensive test as an exploit PoC:** an exploit PoC MUST prove the vulnerability **succeeds** (e.g., unauthorized state change, stolen funds, broken invariant) without wrapping the exploit call in `vm.expectRevert()`.
+- If you find that a valid guard actually blocks the attack, run the dynamic test with `verify_guard=true` (using `vm.expectRevert(...)`) so the harness records `guard_proved=true` / `reverted_at_guard` and `VerdictEngine` marks the hypothesis `REJECTED` (never `CONFIRMED`).
 
 ## 4-Question False-Positive Triage Rubric
 Before supporting a finding, examine all 4 criteria through tool evidence:

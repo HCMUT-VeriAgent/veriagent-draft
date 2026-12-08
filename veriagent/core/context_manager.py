@@ -23,6 +23,7 @@ from veriagent.schemas import (
     ContextUpdateRequest,
     ContextUpdateResult,
     ContractContext,
+    ContractSummary,
     HypothesisStatus,
     ToolCapability,
     ToolSpec,
@@ -155,11 +156,21 @@ _ESSENTIAL_OUTPUT_KEYS: frozenset[str] = frozenset(
         "relative_path",
         "contract",
         "findings",
+        "total_finding_count",
+        "in_scope_finding_count",
         "detectors",
         "matched_count",
+        "edges",
+        "call_edges",
         "compiled",
         "passed",
+        "exploit_reproduced",
+        "is_defensive_test",
         "poc_lint_passed",
+        "violations",
+        "lint_violations",
+        "failure_summary",
+        "summary",
         "exit_code",
         "match_path",
         "match_test",
@@ -267,6 +278,119 @@ class ContextManager:
     def set_contract_context(self, contract_context: ContractContext) -> None:
         self._contract_context = contract_context
 
+    def _ingest_output_into_contract_context(self, data: dict[str, Any]) -> None:
+        """Populate ContractContext incrementally from generic MCP output shapes (ADR D5, D7)."""
+        if not data:
+            return
+        has_structural_keys = any(
+            k in data for k in ("pragmas", "ast", "edges", "call_edges", "project_root")
+        )
+        if self._contract_context is None:
+            if not has_structural_keys:
+                return
+            self._contract_context = ContractContext(
+                project_root=str(data.get("project_root") or "."),
+            )
+
+        ctx = self._contract_context
+        if data.get("project_root") and ctx.project_root in {"", "."}:
+            ctx.project_root = str(data["project_root"])
+
+        pragmas = data.get("pragmas")
+        if isinstance(pragmas, list) and pragmas:
+            cleaned = [str(p).strip() for p in pragmas if str(p).strip()]
+            if cleaned:
+                ctx.solidity_version = ", ".join(cleaned[:4])
+
+        # AST summary (`{"file": ..., "contracts": [...]}`)
+        ast = data.get("ast")
+        if isinstance(ast, dict) and isinstance(ast.get("contracts"), list):
+            ast_file = str(ast.get("file") or "unknown")
+            by_key = {(c.name, c.file): c for c in ctx.contracts}
+            for item in ast["contracts"]:
+                if not isinstance(item, dict) or not item.get("name"):
+                    continue
+                cname = str(item["name"])
+                inherits = [str(x) for x in (item.get("inherits") or []) if x]
+                fn_names: list[str] = []
+                for fn in item.get("functions") or []:
+                    if isinstance(fn, dict) and fn.get("name"):
+                        fn_names.append(str(fn["name"]))
+                        quals = str(fn.get("qualifiers", "")).lower()
+                        if ("external" in quals or "public" in quals) and len(
+                            ctx.entry_points
+                        ) < 30:
+                            ep = f"{cname}.{fn['name']}"
+                            if ep not in ctx.entry_points:
+                                ctx.entry_points.append(ep)
+                key = (cname, ast_file)
+                if key in by_key:
+                    existing = by_key[key]
+                    for parent in inherits:
+                        if parent not in existing.inherits:
+                            existing.inherits.append(parent)
+                    for fn_name in fn_names:
+                        if fn_name not in existing.functions:
+                            existing.functions.append(fn_name)
+                elif len(ctx.contracts) < 30:
+                    summary = ContractSummary(
+                        name=cname,
+                        file=ast_file,
+                        inherits=inherits[:10],
+                        functions=fn_names[:25],
+                    )
+                    ctx.contracts.append(summary)
+                    by_key[key] = summary
+
+        # Inheritance edges (`[{"child": ..., "parent": ..., "file": ...}]`)
+        edges = data.get("edges")
+        if isinstance(edges, list):
+            by_name = {c.name: c for c in ctx.contracts}
+            for edge in edges[:50]:
+                if not isinstance(edge, dict):
+                    continue
+                child = str(edge.get("child") or "")
+                parent = str(edge.get("parent") or "")
+                cfile = str(edge.get("file") or "unknown")
+                if not child or not parent:
+                    continue
+                if child in by_name:
+                    if parent not in by_name[child].inherits:
+                        by_name[child].inherits.append(parent)
+                elif len(ctx.contracts) < 30:
+                    summary = ContractSummary(name=child, file=cfile, inherits=[parent])
+                    ctx.contracts.append(summary)
+                    by_name[child] = summary
+
+        # Compact call graph edges (`[{"caller": ..., "callee": ...}]`)
+        call_edges = data.get("call_edges")
+        if isinstance(call_edges, list):
+            existing_calls = {
+                (str(c.get("caller", "")), str(c.get("callee", ""))) for c in ctx.external_calls
+            }
+            for ce in call_edges[:40]:
+                if not isinstance(ce, dict):
+                    continue
+                caller = str(ce.get("caller") or "")
+                callee = str(ce.get("callee") or "")
+                if caller and callee and (caller, callee) not in existing_calls:
+                    if len(ctx.external_calls) >= 40:
+                        break
+                    ctx.external_calls.append({"caller": caller, "callee": callee})
+                    existing_calls.add((caller, callee))
+
+        # Bounded source snippet caching (`file` + `content` from read_file)
+        file_key = data.get("file") or data.get("relative_path")
+        content_val = data.get("content")
+        if (
+            isinstance(file_key, str)
+            and file_key.endswith(".sol")
+            and isinstance(content_val, str)
+            and content_val
+            and len(ctx.code_snippets) < 4
+        ):
+            ctx.code_snippets[file_key] = content_val[:4000]
+
     def load_static_layers(self) -> dict[str, str]:
         layers: dict[str, str] = {}
         for key, filename in _STATIC_LAYER_FILES:
@@ -366,7 +490,31 @@ class ContextManager:
                     out_data.get("findings") or out_data.get("detectors")
                 )
                 if is_recent or has_findings:
-                    history.append(_truncate_oversized_entry(entry))
+                    bounded = _truncate_oversized_entry(entry)
+                    if has_findings and isinstance(bounded.get("output_data"), dict):
+                        out_copy = dict(bounded["output_data"])
+                        raw_findings = out_copy.get("findings")
+                        if isinstance(raw_findings, list) and len(raw_findings) > 20:
+                            if request.focus_targets:
+                                raw_findings = sorted(
+                                    raw_findings,
+                                    key=lambda item: (
+                                        0
+                                        if isinstance(item, dict)
+                                        and _location_matches_targets(
+                                            str((item.get("location") or {}).get("file", "")),
+                                            (item.get("location") or {}).get("contract"),
+                                            (item.get("location") or {}).get("function"),
+                                            "",
+                                            request.focus_targets,
+                                        )
+                                        else 1
+                                    ),
+                                )
+                            out_copy["findings"] = raw_findings[:20]
+                            out_copy["findings_truncated"] = True
+                            bounded["output_data"] = out_copy
+                    history.append(bounded)
                 else:
                     history.append(
                         {
@@ -502,6 +650,10 @@ class ContextManager:
         elif res.output is not None and not summary:
             summary = str(res.output.data)[:400]
 
+        out_data = res.output.data if res.output else {}
+        if res.status.value == "ok" and isinstance(out_data, dict):
+            self._ingest_output_into_contract_context(out_data)
+
         self._history.setdefault(request.audit_id, []).append(
             {
                 "step_id": request.step_id,
@@ -509,7 +661,7 @@ class ContextManager:
                 "tool_name": res.tool_name,
                 "status": res.status.value,
                 "summary": summary,
-                "output_data": res.output.data if res.output else {},
+                "output_data": out_data,
             }
         )
         return ContextUpdateResult(

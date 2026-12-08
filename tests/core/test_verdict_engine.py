@@ -187,3 +187,41 @@ def test_budget_exceeded_and_failed_tool_limitations_recorded() -> None:
     assert dec.status == HypothesisStatus.UNVERIFIED
     assert dec.reason == "BUDGET_EXCEEDED"
     assert any("omega.fuzz: failed" in item for item in dec.limitations)
+
+
+def test_defensive_guard_poc_never_confirms_l3_and_marks_rejected() -> None:
+    engine = VerdictEngine()
+    hyp = _hyp()
+    complete = CoverageReport(hypothesis_id=hyp.hypothesis_id, complete=True)
+
+    # Guard verification test passed -> REJECTED, NOT CONFIRMED L3!
+    guard_poc = _ev(
+        EvidenceType.POC_TEST,
+        "gamma.run_test",
+        {
+            "passed": True,
+            "poc_lint_passed": True,
+            "exploit_reproduced": False,
+            "is_defensive_test": True,
+            "guard_proved": True,
+            "reverted_at_guard": "test_UnprivilegedCallerCannotUpgradeProxy",
+            "match_test": "test_UnprivilegedCallerCannotUpgradeProxy",
+        },
+    )
+    dec_guard = engine.evaluate(hyp, complete, [], [guard_poc])
+    assert dec_guard.status == HypothesisStatus.REJECTED
+    assert dec_guard.verification_level is None
+
+    # Legacy defensive test name without exploit_reproduced=True must NOT confirm L3
+    defensive_named = _ev(
+        EvidenceType.POC_TEST,
+        "gamma.run_test",
+        {
+            "passed": True,
+            "poc_lint_passed": True,
+            "match_test": "test_UnprivilegedUpgradeIsRejected",
+        },
+    )
+    dec_named = engine.evaluate(hyp, complete, [], [defensive_named])
+    assert dec_named.status == HypothesisStatus.UNVERIFIED
+    assert dec_named.verification_level is None

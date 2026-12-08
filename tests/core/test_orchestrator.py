@@ -243,3 +243,126 @@ async def test_orchestrator_enforces_phase_and_stage_order(tmp_path: Path) -> No
         )
         assert bad_stage.error is not None
         assert bad_stage.error.error_code == "STAGE_ORDER_VIOLATION"
+
+
+async def test_isolated_poc_write_preserves_src_cache_and_bumps_poc_epoch_only(
+    tmp_path: Path,
+) -> None:
+    hub = _FakeHub(_specs())
+    with ProjectStore(tmp_path / "store.sqlite") as store:
+        proj = store.get_or_create_project(tmp_path)
+        orch = Orchestrator(hub, store, proj.project_id, stuck_threshold=3)
+
+        req_src = ExecutionRequest(
+            audit_id="AUD-2",
+            step_id="STP-1",
+            tool_name="alpha.inspect",
+            parameters={"file_path": "src/Vault.sol"},
+        )
+        req_poc = ExecutionRequest(
+            audit_id="AUD-2",
+            step_id="STP-2",
+            tool_name="alpha.inspect",
+            parameters={"file_path": "test/veriagent_poc/PoC_HYP-1.t.sol"},
+        )
+
+        # Initial reads cache in workspace_epoch=0, poc_epoch=0
+        r_src1 = await orch.execute(req_src, current_phase=AuditPhase.VERIFY)
+        assert r_src1.status == ToolRunStatus.OK
+        r_poc1 = await orch.execute(req_poc, current_phase=AuditPhase.VERIFY)
+        assert r_poc1.status == ToolRunStatus.OK
+        assert len(hub.calls) == 2
+
+        # Writing isolated PoC under test/veriagent_poc/ bumps ONLY poc_epoch (not workspace_epoch)
+        r_write = await orch.execute(
+            ExecutionRequest(
+                audit_id="AUD-2",
+                step_id="STP-3",
+                tool_name="gamma.mutate",
+                parameters={"file_path": "test/veriagent_poc/PoC_HYP-1.t.sol"},
+            ),
+            current_phase=AuditPhase.VERIFY,
+        )
+        assert r_write.status == ToolRunStatus.OK
+        assert orch.workspace_epoch == 0
+        assert orch.poc_epoch == 1
+        assert len(hub.calls) == 3
+
+        # src/Vault.sol STILL hits cache (no redundant hub call!)
+        r_src2 = await orch.execute(req_src, current_phase=AuditPhase.VERIFY)
+        assert r_src2.output is not None
+        assert r_src2.output.metadata["cached"] is True
+        assert len(hub.calls) == 3
+
+        # Reading test/veriagent_poc/PoC_HYP-1.t.sol misses cache because poc_epoch bumped
+        r_poc2 = await orch.execute(req_poc, current_phase=AuditPhase.VERIFY)
+        assert r_poc2.output is not None
+        assert r_poc2.output.metadata.get("cached") is not True
+        assert len(hub.calls) == 4
+
+
+async def test_cross_hypothesis_cache_hit_binds_tool_run_without_false_stuck(
+    tmp_path: Path,
+) -> None:
+    hub = _FakeHub(_specs())
+    with ProjectStore(tmp_path / "store.sqlite") as store:
+        proj = store.get_or_create_project(tmp_path)
+        h1 = store.save_hypothesis(
+            proj.project_id,
+            "AUD-X",
+            VulnerabilityHypothesis(
+                vulnerability_type=VulnerabilityType.REENTRANCY,
+                target_location=CodeLocation(file="src/Vault.sol", function="withdraw"),
+                trigger_condition="reenter",
+            ),
+        )
+        h2 = store.save_hypothesis(
+            proj.project_id,
+            "AUD-X",
+            VulnerabilityHypothesis(
+                vulnerability_type=VulnerabilityType.UNCHECKED_LOW_LEVEL_CALL,
+                target_location=CodeLocation(file="src/Vault.sol", function="withdraw"),
+                trigger_condition="unchecked call",
+            ),
+        )
+        orch = Orchestrator(hub, store, proj.project_id, stuck_threshold=2)
+
+        r1 = await orch.execute(
+            ExecutionRequest(
+                audit_id="AUD-X",
+                step_id="STP-1",
+                tool_name="alpha.inspect",
+                parameters={"file_path": "src/Vault.sol"},
+                hypothesis_id=h1.hypothesis_id,
+            ),
+            current_phase=AuditPhase.VERIFY,
+        )
+        assert r1.status == ToolRunStatus.OK
+        assert len(hub.calls) == 1
+
+        # Second hypothesis queries identical args -> cache hit, 0 extra hub calls,
+        # bound to h2, and NOT flagged as stuck!
+        r2 = await orch.execute(
+            ExecutionRequest(
+                audit_id="AUD-X",
+                step_id="STP-2",
+                tool_name="alpha.inspect",
+                parameters={"file_path": "src/Vault.sol"},
+                hypothesis_id=h2.hypothesis_id,
+            ),
+            current_phase=AuditPhase.VERIFY,
+        )
+        assert r2.status == ToolRunStatus.OK
+        assert len(hub.calls) == 1
+        assert r2.output is not None
+        assert r2.output.metadata["cached"] is True
+        assert r2.output.metadata["stuck_detected"] is False
+        assert r2.tool_run is not None
+        assert r2.tool_run.hypothesis_id == h2.hypothesis_id
+        assert r2.tool_run.run_id != (r1.tool_run.run_id if r1.tool_run else None)
+
+        h2_runs = store.list_tool_runs(
+            proj.project_id, audit_id="AUD-X", hypothesis_id=h2.hypothesis_id
+        )
+        assert len(h2_runs) == 1
+        assert h2_runs[0].full_tool_name == "alpha.inspect"

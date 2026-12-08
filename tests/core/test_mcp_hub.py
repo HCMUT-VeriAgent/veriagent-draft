@@ -130,3 +130,28 @@ async def test_crash_auto_restart_up_to_2_times_then_error(tmp_path: Path) -> No
         assert exhausted.tool_run.status == ToolRunStatus.ERROR
         assert exhausted.error is not None
         assert exhausted.error.error_type == ExecutionErrorType.TRANSPORT
+
+
+async def test_phase_aware_lazy_start_skips_irrelevant_servers(tmp_path: Path) -> None:
+    hub = McpClientHub(
+        {
+            "verify_only": McpServerConfig(
+                transport="stdio",
+                command=sys.executable,
+                args=[str(DUMMY_SERVER)],
+                phases=[AuditPhase.VERIFY],
+                enabled=True,
+            ),
+        },
+        workspace_root=tmp_path,
+    )
+    async with hub:
+        # Listing SCOPING tools must NOT start a VERIFY-only server
+        scoping = await hub.list_tools(phase=AuditPhase.SCOPING)
+        assert scoping == []
+        assert hub.is_server_running("verify_only") is False
+
+        # Listing VERIFY tools lazy-starts the server on demand
+        verify_tools = await hub.list_tools(phase=AuditPhase.VERIFY)
+        assert len(verify_tools) > 0
+        assert hub.is_server_running("verify_only") is True

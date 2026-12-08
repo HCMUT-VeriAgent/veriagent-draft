@@ -25,6 +25,7 @@ from veriagent.schemas import (
     ToolOutput,
     ToolRunStatus,
     ToolSpec,
+    new_run_id,
 )
 
 
@@ -37,14 +38,24 @@ def _is_sol_in_src_or_test(raw_path: str) -> bool:
     return "src" in parts or "test" in parts
 
 
-def _modified_solidity_sources(
+def _is_isolated_poc_path(raw_path: str) -> bool:
+    """Return True iff `raw_path` resides under isolated `test/veriagent_poc/`."""
+    norm = raw_path.replace("\\", "/").strip().lstrip("./").lower()
+    parts = list(PurePosixPath(norm).parts)
+    for idx in range(len(parts) - 1):
+        if parts[idx] == "test" and parts[idx + 1] == "veriagent_poc":
+            return True
+    return False
+
+
+def _collect_modified_sol_paths(
     tool_spec: ToolSpec,
     request: ExecutionRequest,
     result: ExecutionResult,
-) -> bool:
-    """Determine generically whether a tool execution modified `.sol` files in `src/` or `test/`."""
+) -> list[str]:
+    """Collect modified `.sol` paths under `src/` or `test/` generically from request/result."""
     if tool_spec.read_only_hint or result.status != ToolRunStatus.OK:
-        return False
+        return []
 
     data = result.output.data if result.output and isinstance(result.output.data, dict) else {}
 
@@ -52,29 +63,53 @@ def _modified_solidity_sources(
     for list_key in ("modified_files", "written_files"):
         raw_list = data.get(list_key)
         if isinstance(raw_list, list):
-            return any(isinstance(p, str) and _is_sol_in_src_or_test(p) for p in raw_list)
+            return [p for p in raw_list if isinstance(p, str) and _is_sol_in_src_or_test(p)]
 
     # 2. Explicit write-result markers (e.g. atomic file writer returning bytes_written / path)
     if "bytes_written" in data or "written_path" in data or "poc_path" in data:
+        found: list[str] = []
         for path_key in ("relative_path", "poc_path", "written_path", "file_path", "path"):
             raw = data.get(path_key)
             if isinstance(raw, str) and _is_sol_in_src_or_test(raw):
-                return True
-        return False
+                found.append(raw)
+        return found
 
     # 3. Build/compile/test runners (structure capability or compiler/test output) do not edit .sol
     if tool_spec.meta.capability == ToolCapability.STRUCTURE:
-        return False
+        return []
     if any(key in data for key in ("compiled", "passed", "exit_code")):
-        return False
+        return []
 
     # 4. Generic mutating tool targeting a .sol path under src/ or test/
     for param_key in ("file_path", "relative_path", "target_file", "path"):
         raw = request.parameters.get(param_key)
         if isinstance(raw, str) and _is_sol_in_src_or_test(raw):
-            return True
+            return [raw]
 
-    return False
+    return []
+
+
+def _classify_solidity_mutation(
+    tool_spec: ToolSpec,
+    request: ExecutionRequest,
+    result: ExecutionResult,
+) -> str:
+    """Classify Solidity write scope: 'none', 'poc_only' (`test/veriagent_poc/`), or 'source'."""
+    paths = _collect_modified_sol_paths(tool_spec, request, result)
+    if not paths:
+        return "none"
+    if all(_is_isolated_poc_path(p) for p in paths):
+        return "poc_only"
+    return "source"
+
+
+def _modified_solidity_sources(
+    tool_spec: ToolSpec,
+    request: ExecutionRequest,
+    result: ExecutionResult,
+) -> bool:
+    """Return True iff a tool execution modified non-isolated `.sol` files."""
+    return _classify_solidity_mutation(tool_spec, request, result) == "source"
 
 
 def _extract_target_location(parameters: dict[str, Any]) -> CodeLocation | None:
@@ -135,15 +170,26 @@ class Orchestrator:
         self._trace_logger = trace_logger
         self._coverage_gate = coverage_gate
         self._workspace_epoch = initial_workspace_epoch
+        self._poc_epoch = 0
         self._stuck_threshold = stuck_threshold
-        self._epoch_call_counts: dict[tuple[str, str, str, int], int] = defaultdict(int)
+        self._epoch_call_counts: dict[tuple[str, str, str, int, str], int] = defaultdict(int)
 
     @property
     def workspace_epoch(self) -> int:
         return self._workspace_epoch
 
+    @property
+    def poc_epoch(self) -> int:
+        return self._poc_epoch
+
     def bump_workspace_epoch(self) -> int:
         self._workspace_epoch += 1
+        return self._workspace_epoch
+
+    def _effective_epoch_for_location(self, target_location: CodeLocation | None) -> int:
+        """Keep `src/` read-only caches valid across isolated `test/veriagent_poc/` edits."""
+        if target_location is not None and _is_isolated_poc_path(target_location.file):
+            return self._workspace_epoch * 1_000_000 + self._poc_epoch
         return self._workspace_epoch
 
     async def execute(
@@ -151,6 +197,7 @@ class Orchestrator:
         request: ExecutionRequest,
         *,
         current_phase: AuditPhase | None = None,
+        skip_stage_check: bool = False,
     ) -> ExecutionResult:
         tool_spec = await self._hub.get_tool(request.tool_name)
         if tool_spec is None:
@@ -185,7 +232,8 @@ class Orchestrator:
             )
 
         if (
-            self._coverage_gate is not None
+            not skip_stage_check
+            and self._coverage_gate is not None
             and current_phase == AuditPhase.VERIFY
             and request.hypothesis_id is not None
         ):
@@ -209,14 +257,22 @@ class Orchestrator:
 
         args_hash = compute_args_hash(request.parameters)
         target_location = _extract_target_location(request.parameters)
-        cache_key = (request.audit_id, request.tool_name, args_hash, self._workspace_epoch)
+        effective_epoch = self._effective_epoch_for_location(target_location)
+        cache_key = (
+            request.audit_id,
+            request.tool_name,
+            args_hash,
+            effective_epoch,
+            request.hypothesis_id or "",
+        )
 
         db_count = self._store.count_duplicate_calls(
             self._project_id,
             request.audit_id,
             request.tool_name,
             args_hash,
-            self._workspace_epoch,
+            effective_epoch,
+            hypothesis_id=request.hypothesis_id,
         )
         prior_count = max(db_count, self._epoch_call_counts[cache_key])
 
@@ -261,16 +317,36 @@ class Orchestrator:
                 ),
             )
 
-        # Read-only cache lookup keyed by (server.tool, args_hash, workspace_epoch) (ADR D7)
+        # Read-only cache lookup keyed by (server.tool, args_hash, effective_epoch) (ADR D7)
         if tool_spec.read_only_hint:
             cached = self._store.lookup_cache(
                 self._project_id,
                 request.audit_id,
                 request.tool_name,
                 args_hash,
-                self._workspace_epoch,
+                effective_epoch,
             )
             if cached is not None:
+                bound_run = cached.tool_run
+                if (
+                    request.hypothesis_id is not None
+                    and cached.tool_run.hypothesis_id != request.hypothesis_id
+                ):
+                    bound_run = cached.tool_run.model_copy(
+                        update={
+                            "run_id": new_run_id(),
+                            "hypothesis_id": request.hypothesis_id,
+                            "target_location": target_location or cached.tool_run.target_location,
+                            "duration_ms": 0,
+                        }
+                    )
+                    self._store.save_tool_run(
+                        self._project_id,
+                        request.audit_id,
+                        bound_run,
+                        output_data=cached.output_data,
+                    )
+
                 new_count = prior_count + 1
                 self._epoch_call_counts[cache_key] = new_count
                 stuck_detected = new_count >= self._stuck_threshold
@@ -282,14 +358,14 @@ class Orchestrator:
                         step_id=request.step_id,
                         server=server_name,
                         tool=raw_tool_name,
-                        tool_version=cached.tool_run.tool_version,
+                        tool_version=bound_run.tool_version,
                         args_hash=args_hash,
-                        workspace_epoch=self._workspace_epoch,
+                        workspace_epoch=effective_epoch,
                         hypothesis_id=request.hypothesis_id,
-                        status=cached.tool_run.status.value,
+                        status=bound_run.status.value,
                         duration_ms=0,
-                        resource_uri=cached.tool_run.resource_uri,
-                        sha256=cached.tool_run.sha256,
+                        resource_uri=bound_run.resource_uri,
+                        sha256=bound_run.sha256,
                         cached=True,
                     )
 
@@ -297,8 +373,8 @@ class Orchestrator:
                     execution_id=request.execution_id,
                     step_id=request.step_id,
                     tool_name=request.tool_name,
-                    status=cached.tool_run.status,
-                    tool_run=cached.tool_run,
+                    status=bound_run.status,
+                    tool_run=bound_run,
                     output=ToolOutput(
                         data=cached.output_data,
                         metadata={
@@ -306,8 +382,8 @@ class Orchestrator:
                             "stuck_detected": stuck_detected,
                             "duplicate_count": new_count,
                         },
-                        resource_uri=cached.tool_run.resource_uri,
-                        sha256=cached.tool_run.sha256,
+                        resource_uri=bound_run.resource_uri,
+                        sha256=bound_run.sha256,
                     ),
                     duration_ms=0,
                 )
@@ -317,7 +393,7 @@ class Orchestrator:
             request.tool_name,
             request.parameters,
             hypothesis_id=request.hypothesis_id,
-            workspace_epoch=self._workspace_epoch,
+            workspace_epoch=effective_epoch,
         )
         new_count = prior_count + 1
         self._epoch_call_counts[cache_key] = new_count
@@ -367,8 +443,12 @@ class Orchestrator:
                 error_code=result.error.error_code if result.error else None,
             )
 
-        # Only invalidate read-only caches when `.sol` files under src/ or test/ were modified
-        if _modified_solidity_sources(tool_spec, request, result):
+        # Separate epoch invalidation: isolated `test/veriagent_poc/` writes only bump poc_epoch
+        # so read-only caches for immutable `src/` contracts stay valid across PoC iterations.
+        mutation = _classify_solidity_mutation(tool_spec, request, result)
+        if mutation == "source":
             self._workspace_epoch += 1
+        elif mutation == "poc_only":
+            self._poc_epoch += 1
 
         return result

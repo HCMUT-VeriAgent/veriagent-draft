@@ -10,7 +10,7 @@ from pathlib import Path
 
 from veriagent.cli.mode_controller import ModeController
 from veriagent.cli.policies import AutonomousPolicy, ReplApprovalPolicy
-from veriagent.cli.workspace import prepare_isolated_workspace
+from veriagent.cli.workspace import prepare_isolated_workspace, save_project_build_cache
 from veriagent.core.agent_loop import AgentLoop
 from veriagent.core.context_manager import ContextManager
 from veriagent.core.coverage_gate import CoverageGate
@@ -22,7 +22,13 @@ from veriagent.llm.client import LLMClient, LlmConfig, LlmProviderFormat
 from veriagent.memory.project_store import DEFAULT_STORE_PATH, ProjectStore
 from veriagent.memory.trace_logger import TraceLogger
 from veriagent.report.generator import ReportGenerator
-from veriagent.schemas import AuditPhase, AuditTaskRequest, BudgetConfig, OperationMode
+from veriagent.schemas import (
+    AuditPhase,
+    AuditTaskRequest,
+    BudgetConfig,
+    ContractContext,
+    OperationMode,
+)
 
 # Approximate USD per 1M tokens (input, output) for cost tracking & --max-cost enforcement.
 # Override via VERIAGENT_INPUT_COST_PER_1M_USD / VERIAGENT_OUTPUT_COST_PER_1M_USD or CLI flags.
@@ -114,12 +120,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum steps allowed in RECON phase before advancing (default: 6)",
     )
     audit.add_argument(
+        "--max-verify-steps",
+        type=int,
+        default=None,
+        help=(
+            "Maximum steps allowed in VERIFY phase (default: auto-scaled from --max-steps, min 40)"
+        ),
+    )
+    audit.add_argument(
+        "--no-bootstrap-scoping",
+        action="store_true",
+        help="Disable deterministic SCOPING bootstrap and let LLM drive SCOPING turns",
+    )
+    audit.add_argument(
+        "--no-build-cache",
+        action="store_true",
+        help="Disable selective content-addressed Foundry build cache reuse across sessions",
+    )
+    audit.add_argument(
         "--max-tokens",
         type=int,
         default=800_000,
         help="Maximum cumulative LLM tokens per audit session (default: 800000)",
     )
+    audit.add_argument(
+        "--max-duration-s",
+        type=int,
+        default=1800,
+        help="Maximum wall-clock duration in seconds per audit session (default: 1800)",
+    )
     audit.add_argument("--max-cost", type=float, default=5.0)
+    audit.add_argument(
+        "--llm-timeout-s",
+        type=float,
+        default=float(os.environ.get("VERIAGENT_LLM_TIMEOUT_S", "90.0")),
+        help="HTTP timeout in seconds per LLM API call (default: 90.0)",
+    )
     audit.add_argument("--model", default=os.environ.get("VERIAGENT_MODEL", "gpt-4o"))
     audit.add_argument(
         "--provider",
@@ -161,10 +197,17 @@ async def _run_audit_async(args: argparse.Namespace) -> int:
 
     budget_cfg = BudgetConfig(
         max_steps=args.max_steps,
+        max_duration_s=args.max_duration_s,
         max_tokens=args.max_tokens,
         max_cost_usd=args.max_cost,
     )
     budget_cfg.max_steps_per_phase[AuditPhase.RECON] = max(1, int(args.max_recon_steps))
+    verify_cap = (
+        max(1, int(args.max_verify_steps))
+        if args.max_verify_steps is not None
+        else max(40, int(args.max_steps) - int(args.max_recon_steps) - 15)
+    )
+    budget_cfg.max_steps_per_phase[AuditPhase.VERIFY] = verify_cap
 
     request = AuditTaskRequest(
         audit_target=str(target_path),
@@ -175,7 +218,12 @@ async def _run_audit_async(args: argparse.Namespace) -> int:
     )
 
     # Copy target to isolated `.veriagent/workspaces/<audit_id>/workspace` (ADR D9)
-    prepared = prepare_isolated_workspace(target_path, request.audit_id)
+    build_cache_dir = None if args.no_build_cache else (Path(".veriagent") / "build_cache")
+    prepared = prepare_isolated_workspace(
+        target_path,
+        request.audit_id,
+        build_cache_dir=build_cache_dir,
+    )
     workspace = prepared.workspace_dir
 
     trace_path = Path(".veriagent") / "workspaces" / request.audit_id / "trace.jsonl"
@@ -188,79 +236,97 @@ async def _run_audit_async(args: argparse.Namespace) -> int:
         input_cost_override=args.input_cost_per_1m,
         output_cost_override=args.output_cost_per_1m,
     )
+    fallback_pricing = {fb: resolve_model_pricing(fb) for fb in fallback_models}
     llm_cfg = LlmConfig(
         provider=LlmProviderFormat(args.provider),
         model_id=args.model,
         api_key=os.environ.get("VERIAGENT_API_KEY", os.environ.get("OPENAI_API_KEY", "")),
         base_url=os.environ.get("VERIAGENT_BASE_URL", ""),
+        timeout_s=args.llm_timeout_s,
         max_retries=int(os.environ.get("VERIAGENT_MAX_RETRIES", "3")),
         fallback_models=fallback_models,
         input_cost_per_1m_usd=input_cost,
         output_cost_per_1m_usd=output_cost,
+        fallback_pricing_per_1m_usd=fallback_pricing,
     )
     llm_client = LLMClient(llm_cfg, trace_logger=trace_logger)
 
     project_identity = target_path if target_path.is_dir() else target_path.parent
-    with ProjectStore(args.db) as store:
-        proj = store.get_or_create_project(project_identity)
-        store.sync_project_files(proj.project_id, workspace)
+    try:
+        with ProjectStore(args.db) as store:
+            proj = store.get_or_create_project(project_identity)
+            store.sync_project_files(proj.project_id, workspace)
 
-        async with McpClientHub.from_config_file(
-            Path(args.mcp_config),
-            workspace_root=workspace,
-        ) as hub:
-            gate = CoverageGate(hub, store, proj.project_id)
-            verdict_engine = VerdictEngine()
-            orchestrator = Orchestrator(
-                hub,
-                store,
-                proj.project_id,
-                trace_logger=trace_logger,
-                coverage_gate=gate,
-            )
-            ctx_mgr = ContextManager(hub, store, proj.project_id)
-            planner = Planner(llm_client, ctx_mgr, hub)
-            policy = ReplApprovalPolicy() if mode == OperationMode.REPL else AutonomousPolicy()
-
-            loop = AgentLoop(
-                planner=planner,
-                orchestrator=orchestrator,
-                coverage_gate=gate,
-                verdict_engine=verdict_engine,
-                context_manager=ctx_mgr,
-                catalog=hub,
-                store=store,
-                project_id=proj.project_id,
-                approval_policy=policy,
-                trace_logger=trace_logger,
-            )
-            controller = ModeController(
-                agent_loop=loop,
-                orchestrator=orchestrator,
-                coverage_gate=gate,
-                catalog=hub,
-                store=store,
-                project_id=proj.project_id,
-                approval_policy=policy,
+            async with McpClientHub.from_config_file(
+                Path(args.mcp_config),
                 workspace_root=workspace,
-                context_manager=ctx_mgr,
-            )
-            output = await controller.run(request)
-            output.execution_summary["workspace_dir"] = str(workspace)
-            output.execution_summary["scaffolded"] = prepared.scaffolded
-            output.execution_summary["forge_std_mode"] = prepared.forge_std_mode
+            ) as hub:
+                gate = CoverageGate(hub, store, proj.project_id)
+                verdict_engine = VerdictEngine()
+                orchestrator = Orchestrator(
+                    hub,
+                    store,
+                    proj.project_id,
+                    trace_logger=trace_logger,
+                    coverage_gate=gate,
+                )
+                ctx_mgr = ContextManager(
+                    hub,
+                    store,
+                    proj.project_id,
+                    contract_context=ContractContext(
+                        project_root=str(workspace),
+                        solidity_version=prepared.solc_pragma or "unknown",
+                    ),
+                )
+                planner = Planner(llm_client, ctx_mgr, hub)
+                policy = ReplApprovalPolicy() if mode == OperationMode.REPL else AutonomousPolicy()
 
-            report_dir = (
-                Path(args.report_dir).resolve()
-                if args.report_dir
-                else Path(".veriagent") / "workspaces" / request.audit_id / "reports"
-            )
-            reporter = ReportGenerator(output_dir=report_dir, trace_path=trace_path)
-            report_paths = reporter.generate_report(output, list(args.report_formats))
-            payload = output.model_dump(mode="json")
-            payload["reports"] = {fmt: str(path) for fmt, path in report_paths.items()}
-            print(json.dumps(payload, indent=2))
-            return 0
+                loop = AgentLoop(
+                    planner=planner,
+                    orchestrator=orchestrator,
+                    coverage_gate=gate,
+                    verdict_engine=verdict_engine,
+                    context_manager=ctx_mgr,
+                    catalog=hub,
+                    store=store,
+                    project_id=proj.project_id,
+                    approval_policy=policy,
+                    trace_logger=trace_logger,
+                    bootstrap_scoping=not args.no_bootstrap_scoping,
+                )
+                controller = ModeController(
+                    agent_loop=loop,
+                    orchestrator=orchestrator,
+                    coverage_gate=gate,
+                    catalog=hub,
+                    store=store,
+                    project_id=proj.project_id,
+                    approval_policy=policy,
+                    workspace_root=workspace,
+                    context_manager=ctx_mgr,
+                )
+                output = await controller.run(request)
+                if build_cache_dir is not None and not prepared.build_cache_hit:
+                    save_project_build_cache(workspace, build_cache_dir)
+                output.execution_summary["workspace_dir"] = str(workspace)
+                output.execution_summary["scaffolded"] = prepared.scaffolded
+                output.execution_summary["forge_std_mode"] = prepared.forge_std_mode
+                output.execution_summary["build_cache_hit"] = prepared.build_cache_hit
+
+                report_dir = (
+                    Path(args.report_dir).resolve()
+                    if args.report_dir
+                    else Path(".veriagent") / "workspaces" / request.audit_id / "reports"
+                )
+                reporter = ReportGenerator(output_dir=report_dir, trace_path=trace_path)
+                report_paths = reporter.generate_report(output, list(args.report_formats))
+                payload = output.model_dump(mode="json")
+                payload["reports"] = {fmt: str(path) for fmt, path in report_paths.items()}
+                print(json.dumps(payload, indent=2))
+                return 0
+    finally:
+        await llm_client.aclose()
 
 
 def main(argv: list[str] | None = None) -> int:

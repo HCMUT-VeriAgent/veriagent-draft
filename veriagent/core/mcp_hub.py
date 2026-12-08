@@ -47,6 +47,7 @@ class McpServerConfig(BaseModel):
     command: str
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
+    phases: list[AuditPhase] | None = None
     enabled: bool = True
     description: str = ""
 
@@ -261,9 +262,21 @@ class McpClientHub:
             return handle.server_version
 
     async def list_tools(self, phase: AuditPhase | None = None) -> list[ToolSpec]:
-        """Discover all tools dynamically across enabled servers via MCP `tools/list`."""
+        """Discover all tools dynamically across enabled servers via MCP `tools/list`.
+
+        True lazy-start (ADR D1): when `phase` is given and an uninitialized server declares
+        `phases` in `mcp_servers.json` that exclude `phase`, defer starting that server until
+        a matching phase or explicit tool call needs it.
+        """
         specs: list[ToolSpec] = []
         for server_name, handle in self._handles.items():
+            if (
+                phase is not None
+                and not handle.initialized
+                and handle.config.phases is not None
+                and phase not in handle.config.phases
+            ):
+                continue
             async with self._locks[server_name]:
                 if not handle.initialized:
                     await self._start_handle_unlocked(handle)
@@ -528,6 +541,16 @@ class McpClientHub:
                 or payload.get("text")
                 or "Tool returned error"
             )
+            raw_violations = payload.get("violations")
+            if isinstance(raw_violations, list) and raw_violations:
+                formatted_v = "; ".join(
+                    f"[{v.get('rule', 'LINT')}] {v.get('message', '')}"
+                    if isinstance(v, dict)
+                    else str(v)
+                    for v in raw_violations
+                )
+                if formatted_v and formatted_v not in msg:
+                    msg = f"{msg} | Violations: {formatted_v}"
             run = ToolRun(
                 server=server_name,
                 tool=raw_tool_name,
@@ -536,7 +559,7 @@ class McpClientHub:
                 workspace_epoch=workspace_epoch,
                 hypothesis_id=hypothesis_id,
                 status=ToolRunStatus.FAILED,
-                summary=msg[:500],
+                summary=msg[:1000],
                 resource_uri=resource_uri,
                 sha256=sha256,
                 duration_ms=duration_ms,

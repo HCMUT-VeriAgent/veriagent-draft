@@ -49,7 +49,7 @@ class BudgetConfig(BaseModel):
             AuditPhase.REPORT: 5,
         }
     )
-    max_duration_s: int = Field(default=900, ge=1)
+    max_duration_s: int = Field(default=1800, ge=1)
     max_tokens: int = Field(default=800_000, ge=1000)
     max_cost_usd: float = Field(default=5.0, gt=0.0)
     max_plan_retries: int = Field(default=3, ge=0)

@@ -7,6 +7,8 @@ CoverageReport, ToolRun records, and Evidence objects.
 
 from __future__ import annotations
 
+import re
+
 from pydantic import BaseModel, Field
 
 from veriagent.schemas import (
@@ -22,6 +24,35 @@ from veriagent.schemas import (
     VerificationLevel,
     VulnerabilityHypothesis,
 )
+
+_DEFENSIVE_TEST_NAME_RE = re.compile(
+    r"(?:cannot|is_?rejected|rejected|reverts?\b|blocked|prevented|prevents|"
+    r"protected|guarded|denied|disallowed|not_?vulnerable|fails_?on_?unauthorized|"
+    r"only_?owner_?enforced|access_?denied|^testfail)",
+    re.IGNORECASE,
+)
+
+
+def is_valid_l3_poc_evidence(ev: Evidence) -> bool:
+    """Return True iff `ev` is an honest exploit-reproducing PoC (never a defensive guard test)."""
+    if ev.evidence_type != EvidenceType.POC_TEST:
+        return False
+    if ev.content.get("poc_lint_passed") is not True:
+        return False
+    if ev.content.get("passed") is not True:
+        return False
+    if ev.content.get("exploit_reproduced") is False:
+        return False
+    if ev.content.get("is_defensive_test") is True:
+        return False
+    if ev.content.get("guard_proved") is True or bool(ev.content.get("reverted_at_guard")):
+        return False
+    match_test = str(ev.content.get("match_test") or "")
+    return not (
+        match_test
+        and _DEFENSIVE_TEST_NAME_RE.search(match_test)
+        and ev.content.get("exploit_reproduced") is not True
+    )
 
 
 class VerdictDecision(BaseModel):
@@ -63,15 +94,14 @@ class VerdictEngine:
         static_engines: set[str] = set()
 
         for ev in evidences:
-            if ev.evidence_type in {EvidenceType.POC_TEST, EvidenceType.FUZZ_COUNTEREXAMPLE}:
+            if ev.evidence_type == EvidenceType.POC_TEST:
+                if is_valid_l3_poc_evidence(ev):
+                    l3_ids.append(ev.evidence_id)
+
+            elif ev.evidence_type == EvidenceType.FUZZ_COUNTEREXAMPLE:
                 lint_ok = ev.content.get("poc_lint_passed") is True
-                reproduced = (
-                    ev.evidence_type == EvidenceType.POC_TEST and ev.content.get("passed") is True
-                ) or (
-                    ev.evidence_type == EvidenceType.FUZZ_COUNTEREXAMPLE
-                    and (
-                        ev.content.get("violated") is True or bool(ev.content.get("counterexample"))
-                    )
+                reproduced = ev.content.get("violated") is True or bool(
+                    ev.content.get("counterexample")
                 )
                 if lint_ok and reproduced:
                     l3_ids.append(ev.evidence_id)

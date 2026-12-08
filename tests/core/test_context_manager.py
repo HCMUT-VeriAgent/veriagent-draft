@@ -331,3 +331,87 @@ async def test_phase_transition_compaction_strips_bulky_outputs_and_keeps_findin
         assert out_data["file"] == "src/WellUpgradeable.sol"
         assert out_data["findings"][0]["detector"] == "unprotected-upgrade"
         assert out_data["resource_uri"] == "veriagent://runs/RUN-1/out.json"
+
+
+async def test_contract_context_ingested_automatically_and_findings_capped_by_scope(
+    tmp_path: Path,
+) -> None:
+    from veriagent.schemas import ToolOutput
+
+    with ProjectStore(tmp_path / "store.sqlite") as store:
+        proj = store.get_or_create_project(tmp_path)
+        cm = ContextManager(_FakeCatalog(_sample_tools()), store, proj.project_id)
+
+        # Ingest project listing, AST, inheritance edges, call edges, and 25 findings
+        updates = [
+            {"project_root": str(tmp_path), "pragmas": ["^0.8.20"]},
+            {
+                "ast": {
+                    "file": "WellUpgradeable.sol",
+                    "contracts": [
+                        {
+                            "name": "WellUpgradeable",
+                            "inherits": ["UUPSUpgradeable"],
+                            "functions": [
+                                {"name": "upgradeTo", "qualifiers": "external"},
+                            ],
+                        }
+                    ],
+                }
+            },
+            {
+                "call_edges": [
+                    {"caller": "WellUpgradeable.upgradeTo", "callee": "_authorizeUpgrade"}
+                ]
+            },
+            {
+                "findings": [
+                    {
+                        "detector": f"det-{i}",
+                        "location": {
+                            "file": ("src/WellUpgradeable.sol" if i == 24 else f"src/Other{i}.sol"),
+                        },
+                    }
+                    for i in range(25)
+                ]
+            },
+        ]
+        for idx, payload in enumerate(updates):
+            await cm.update_context(
+                ContextUpdateRequest(
+                    audit_id="AUD-INGEST",
+                    step_id=f"STP-{idx}",
+                    execution_result=ExecutionResult(
+                        execution_id=f"EXE-{idx}",
+                        step_id=f"STP-{idx}",
+                        tool_name=f"alpha.step_{idx}",
+                        status=ToolRunStatus.OK,
+                        tool_run=ToolRun(
+                            server="alpha",
+                            tool=f"step_{idx}",
+                            args_hash=f"h{idx}",
+                            status=ToolRunStatus.OK,
+                            summary="ok",
+                        ),
+                        output=ToolOutput(data=payload),
+                    ),
+                )
+            )
+
+        ctx = await cm.get_context(
+            ContextRequest(
+                audit_id="AUD-INGEST",
+                current_phase=AuditPhase.HYPOTHESIS,
+                focus_targets=["src/WellUpgradeable.sol"],
+            )
+        )
+        assert ctx.contract_context is not None
+        assert ctx.contract_context.solidity_version == "^0.8.20"
+        assert ctx.contract_context.contracts[0].name == "WellUpgradeable"
+        assert "WellUpgradeable.upgradeTo" in ctx.contract_context.entry_points
+        assert ctx.contract_context.external_calls[0]["callee"] == "_authorizeUpgrade"
+
+        findings_entry = ctx.execution_history[-1]["output_data"]
+        assert len(findings_entry["findings"]) == 20
+        assert findings_entry["findings_truncated"] is True
+        assert findings_entry["findings"][0]["location"]["file"] == "src/WellUpgradeable.sol"

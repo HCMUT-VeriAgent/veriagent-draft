@@ -25,7 +25,6 @@ from veriagent.schemas import (
     PlanningRequest,
     PlanStatus,
     PlanStep,
-    ToolCapability,
     ToolSpec,
     VulnerabilityType,
 )
@@ -92,8 +91,6 @@ class Planner:
             if explicit_tools is not None
             else await self._catalog.list_tools(phase=request.phase)
         )
-        if request.phase == AuditPhase.VERIFY:
-            allowed_specs = [s for s in allowed_specs if s.meta.capability != ToolCapability.STATIC]
         allowed_map: dict[str, ToolSpec] = {s.full_name: s for s in allowed_specs}
 
         set_ctx = getattr(self._reasoning, "set_trace_context", None)
@@ -113,8 +110,11 @@ class Planner:
 
         errors: list[str] = []
         overflow_retried = False
+        set_choice = getattr(self._reasoning, "set_next_tool_choice", None)
 
         for _attempt in range(self._max_plan_retries + 1):
+            if assembled.tools and callable(set_choice):
+                set_choice("required")
             try:
                 response = await self._reasoning.generate_with_tools(
                     assembled.static_system_prompt,
@@ -168,9 +168,6 @@ class Planner:
 
             errors = parsed_or_errors
             if any("Empty tool_calls" in err for err in errors):
-                set_choice = getattr(self._reasoning, "set_next_tool_choice", None)
-                if callable(set_choice):
-                    set_choice("required")
                 prior_text = str(response.get("text", "")).strip()
                 if prior_text:
                     messages.append({"role": "assistant", "content": prior_text})

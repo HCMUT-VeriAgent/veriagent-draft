@@ -452,3 +452,159 @@ async def test_coverage_gate_accepts_poc_tsol_and_l3_reproduction_completion(
         rep_complete = await gate.check(hyp.hypothesis_id)
         assert rep_complete.complete is True
         assert rep_complete.missing_tools == []
+
+
+async def test_coverage_gate_completes_on_verified_guard_proof_without_fuzz_or_separate_write(
+    tmp_path: Path,
+) -> None:
+    from veriagent.core.verdict_engine import VerdictEngine
+    from veriagent.schemas import Evidence, EvidenceType, HypothesisStatus
+
+    specs = [
+        _spec(
+            "alpha",
+            "search",
+            phases=[AuditPhase.VERIFY],
+            capability=ToolCapability.STRUCTURE,
+            stage=1,
+            read_only=True,
+        ),
+        _spec(
+            "gamma",
+            "write_poc_file",
+            phases=[AuditPhase.VERIFY],
+            capability=ToolCapability.DYNAMIC,
+            stage=3,
+            read_only=False,
+        ),
+        _spec(
+            "gamma",
+            "exec_poc",
+            phases=[AuditPhase.VERIFY],
+            capability=ToolCapability.DYNAMIC,
+            stage=3,
+            read_only=False,
+        ),
+        _spec(
+            "omega",
+            "fuzz_inv",
+            phases=[AuditPhase.VERIFY],
+            capability=ToolCapability.FUZZ,
+            stage=3,
+            read_only=False,
+        ),
+    ]
+    store, project_id, hyp = _setup_store_with_hyp(tmp_path)
+    with store:
+        gate = CoverageGate(_FakeCatalog(specs), store, project_id)
+        poc_run = store.save_tool_run(
+            project_id,
+            "AUD-1",
+            ToolRun(
+                server="gamma",
+                tool="exec_poc",
+                args_hash="g1",
+                hypothesis_id=hyp.hypothesis_id,
+                target_location=CodeLocation(
+                    file=f"test/veriagent_poc/PoC_{hyp.hypothesis_id}.t.sol"
+                ),
+                status=ToolRunStatus.OK,
+            ),
+        )
+        ev = store.save_evidence(
+            project_id,
+            "AUD-1",
+            Evidence(
+                evidence_type=EvidenceType.POC_TEST,
+                source_tool="gamma.exec_poc",
+                run_id=poc_run.run_id,
+                location=CodeLocation(file=f"test/veriagent_poc/PoC_{hyp.hypothesis_id}.t.sol"),
+                content={
+                    "passed": True,
+                    "poc_lint_passed": True,
+                    "exploit_reproduced": False,
+                    "is_defensive_test": True,
+                    "guard_proved": True,
+                    "reverted_at_guard": "test_GuardBlocksCaller()",
+                },
+            ),
+            hypothesis_ids=[hyp.hypothesis_id],
+        )
+
+        rep = await gate.check(hyp.hypothesis_id)
+        assert rep.complete is True
+        assert rep.missing_tools == []
+
+        verdict = VerdictEngine().evaluate(hyp, rep, [poc_run], [ev])
+        assert verdict.status == HypothesisStatus.REJECTED
+        assert verdict.verification_level is None
+
+
+async def test_stage_order_not_bypassed_by_non_static_runs_only(tmp_path: Path) -> None:
+    specs = [
+        _spec(
+            "alpha",
+            "inspect",
+            phases=[AuditPhase.SCOPING, AuditPhase.VERIFY],
+            capability=ToolCapability.STRUCTURE,
+            stage=1,
+        ),
+        _spec(
+            "beta",
+            "scan",
+            phases=[AuditPhase.RECON],
+            capability=ToolCapability.STATIC,
+            stage=2,
+        ),
+        _spec(
+            "gamma",
+            "exec_poc",
+            phases=[AuditPhase.VERIFY],
+            capability=ToolCapability.DYNAMIC,
+            stage=3,
+            read_only=False,
+        ),
+    ]
+    store, project_id, hyp = _setup_store_with_hyp(tmp_path)
+    with store:
+        gate = CoverageGate(_FakeCatalog(specs), store, project_id)
+        # 3 arbitrary non-static runs must NOT bypass Stage 1 before Stage 3
+        for idx in range(3):
+            store.save_tool_run(
+                project_id,
+                "AUD-1",
+                ToolRun(
+                    server="alpha",
+                    tool="inspect",
+                    args_hash=f"r{idx}",
+                    hypothesis_id=None,
+                    status=ToolRunStatus.OK,
+                ),
+            )
+        # Project-level alpha.inspect satisfies STRUCTURE; test with a stage-1 tool that hasn't run
+        specs.append(
+            _spec(
+                "alpha",
+                "trace_deep",
+                phases=[AuditPhase.VERIFY],
+                capability=ToolCapability.STRUCTURE,
+                stage=1,
+            )
+        )
+        ok_before_static, _ = await gate.check_stage_allowed(hyp.hypothesis_id, specs[2])
+        assert ok_before_static is False
+
+        # Once RECON STATIC completes at project level, stage 3 unlocks cleanly
+        store.save_tool_run(
+            project_id,
+            "AUD-1",
+            ToolRun(
+                server="beta",
+                tool="scan",
+                args_hash="s1",
+                hypothesis_id=None,
+                status=ToolRunStatus.OK,
+            ),
+        )
+        ok_after_static, _ = await gate.check_stage_allowed(hyp.hypothesis_id, specs[2])
+        assert ok_after_static is True

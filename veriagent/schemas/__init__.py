@@ -65,12 +65,16 @@ from veriagent.schemas.planning import (
     ToolSpec,
 )
 from veriagent.schemas.taxonomy import (
+    VULNERABILITY_DEFAULT_RISK,
+    VULNERABILITY_RECOMMENDATION_MAP,
     VULNERABILITY_STANDARD_MAP,
     Impact,
     Likelihood,
     Severity,
     VulnerabilityType,
+    assess_impact_likelihood,
     compute_severity,
+    recommendation_for,
     standard_ids_for,
 )
 
@@ -120,10 +124,13 @@ __all__ = [
     "ToolRunStatus",
     "ToolSpec",
     "VALID_HYPOTHESIS_TRANSITIONS",
+    "VULNERABILITY_DEFAULT_RISK",
+    "VULNERABILITY_RECOMMENDATION_MAP",
     "VULNERABILITY_STANDARD_MAP",
     "VerificationLevel",
     "VulnerabilityHypothesis",
     "VulnerabilityType",
+    "assess_impact_likelihood",
     "compute_severity",
     "is_valid_prefixed_id",
     "new_audit_id",
@@ -134,6 +141,7 @@ __all__ = [
     "new_plan_id",
     "new_run_id",
     "new_step_id",
+    "recommendation_for",
     "standard_ids_for",
     "validate_hypothesis_transition",
 ]

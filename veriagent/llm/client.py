@@ -140,7 +140,7 @@ class LlmConfig(BaseModel):
     base_url: str = ""
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tokens: int = Field(default=4096, ge=64)
-    timeout_s: float = Field(default=60.0, gt=0.0)
+    timeout_s: float = Field(default=90.0, gt=0.0)
     max_retries: int = Field(default=3, ge=0)
     base_backoff_s: float = Field(default=1.0, ge=0.0)
     max_backoff_s: float = Field(default=8.0, ge=0.0)
@@ -148,6 +148,7 @@ class LlmConfig(BaseModel):
     fallback_models: list[str] = Field(default_factory=list)
     input_cost_per_1m_usd: float = Field(default=0.0, ge=0.0)
     output_cost_per_1m_usd: float = Field(default=0.0, ge=0.0)
+    fallback_pricing_per_1m_usd: dict[str, tuple[float, float]] = Field(default_factory=dict)
 
     def resolved_base_url(self) -> str:
         if self.base_url.strip():
@@ -216,6 +217,29 @@ def _is_context_overflow(status_code: int, body_text: str) -> bool:
     )
 
 
+def _is_content_policy_error(status_code: int, body_text: str) -> bool:
+    """Detect provider content/safety policy refusals eligible for fallback model routing."""
+    if status_code not in {400, 403, 422}:
+        return False
+    lower = body_text.lower()
+    return any(
+        needle in lower
+        for needle in (
+            "content_policy",
+            "content_filter",
+            "content management policy",
+            "policy violation",
+            "safety filter",
+            "safety system",
+            "safety_settings",
+            "blocked by",
+            "moderation",
+            "unsafe content",
+            "prohibited_content",
+        )
+    )
+
+
 class LLMClient:
     """Native tool-calling LLM client implementing `IReasoning` (ADR D5, D13)."""
 
@@ -233,6 +257,26 @@ class LLMClient:
         self._trace_phase: str | None = None
         self._trace_step_id: str | None = None
         self._next_tool_choice: str | None = None
+        self._http_client: httpx2.AsyncClient | None = None
+
+    def _get_http_client(self) -> httpx2.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx2.AsyncClient(
+                timeout=self._config.timeout_s,
+                transport=self._transport,
+            )
+        return self._http_client
+
+    async def aclose(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+        self._http_client = None
+
+    async def __aenter__(self) -> LLMClient:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.aclose()
 
     @property
     def config(self) -> LlmConfig:
@@ -253,10 +297,35 @@ class LLMClient:
         self._trace_phase = phase
         self._trace_step_id = step_id
 
-    def _compute_cost_usd(self, input_tokens: int, output_tokens: int) -> float:
+    def _resolve_rates_for_model(self, model_id: str | None) -> tuple[float, float]:
+        if (
+            model_id
+            and model_id != self._config.model_id
+            and self._config.fallback_pricing_per_1m_usd
+        ):
+            if model_id in self._config.fallback_pricing_per_1m_usd:
+                return self._config.fallback_pricing_per_1m_usd[model_id]
+            lower = model_id.strip().lower()
+            for key, rates in self._config.fallback_pricing_per_1m_usd.items():
+                kl = key.strip().lower()
+                if lower == kl or lower.startswith(kl):
+                    return rates
+        return (self._config.input_cost_per_1m_usd, self._config.output_cost_per_1m_usd)
+
+    def _compute_cost_usd(
+        self,
+        input_tokens: int,
+        output_tokens: int,
+        *,
+        model_id: str | None = None,
+        cached_input_tokens: int = 0,
+    ) -> float:
+        in_rate, out_rate = self._resolve_rates_for_model(model_id)
+        cached = max(0, min(cached_input_tokens, input_tokens))
+        uncached = input_tokens - cached
+        cache_multiplier = 0.1 if self._config.provider == LlmProviderFormat.ANTHROPIC else 0.5
         cost = (
-            input_tokens * self._config.input_cost_per_1m_usd
-            + output_tokens * self._config.output_cost_per_1m_usd
+            uncached * in_rate + cached * in_rate * cache_multiplier + output_tokens * out_rate
         ) / 1_000_000.0
         return round(cost, 8)
 
@@ -312,6 +381,7 @@ class LLMClient:
                 "messages": messages,
             }
             if anthropic_tools:
+                anthropic_tools[-1]["cache_control"] = {"type": "ephemeral"}
                 payload["tools"] = anthropic_tools
                 if tool_choice_override == "required":
                     payload["tool_choice"] = {"type": "any"}
@@ -375,6 +445,7 @@ class LLMClient:
             usage_raw = body.get("usage", {}) or {}
             in_tok = int(usage_raw.get("input_tokens", 0))
             out_tok = int(usage_raw.get("output_tokens", 0))
+            cached_in_tok = int(usage_raw.get("cache_read_input_tokens", 0) or 0)
             stop_reason = str(body.get("stop_reason", ""))
         else:
             choices = body.get("choices", []) or []
@@ -405,19 +476,32 @@ class LLMClient:
             usage_raw = body.get("usage", {}) or {}
             in_tok = int(usage_raw.get("prompt_tokens", usage_raw.get("input_tokens", 0)))
             out_tok = int(usage_raw.get("completion_tokens", usage_raw.get("output_tokens", 0)))
+            prompt_details = usage_raw.get("prompt_tokens_details") or {}
+            cached_in_tok = int(
+                (prompt_details.get("cached_tokens") if isinstance(prompt_details, dict) else 0)
+                or usage_raw.get("cached_tokens", 0)
+                or 0
+            )
             stop_reason = str(first.get("finish_reason", ""))
 
-        cost = self._compute_cost_usd(in_tok, out_tok)
+        resolved_model = model_id or self._config.model_id
+        cost = self._compute_cost_usd(
+            in_tok,
+            out_tok,
+            model_id=resolved_model,
+            cached_input_tokens=cached_in_tok,
+        )
         return {
             "text": "\n".join(text_parts),
             "tool_calls": tool_calls,
             "usage": {
                 "input_tokens": in_tok,
+                "cached_input_tokens": cached_in_tok,
                 "output_tokens": out_tok,
                 "total_tokens": in_tok + out_tok,
                 "cost_usd": cost,
             },
-            "model": model_id or self._config.model_id,
+            "model": resolved_model,
             "temperature": self._config.temperature,
             "latency_ms": latency_ms,
             "stop_reason": stop_reason,
@@ -497,11 +581,8 @@ class LLMClient:
                     req_headers["connection"] = "close"
 
                 try:
-                    async with httpx2.AsyncClient(
-                        timeout=self._config.timeout_s,
-                        transport=self._transport,
-                    ) as client:
-                        resp = await client.post(url, headers=req_headers, json=payload)
+                    client = self._get_http_client()
+                    resp = await client.post(url, headers=req_headers, json=payload)
                 except (httpx2.TransportError, httpx2.TimeoutException) as exc:
                     last_error = LlmClientError(
                         f"LLM transport error (model={active_model}, "
@@ -556,6 +637,7 @@ class LLMClient:
                     raise err
 
                 quota_exhausted = _is_quota_exhausted(resp.status_code, resp.text, resp.headers)
+                policy_blocked = _is_content_policy_error(resp.status_code, body_text)
                 retryable = (resp.status_code in RETRYABLE_STATUS_CODES) and not quota_exhausted
                 last_error = LlmClientError(
                     f"LLM API returned HTTP {resp.status_code} (model={active_model}, "
@@ -581,7 +663,7 @@ class LLMClient:
                     await asyncio.sleep(delay)
                     continue
 
-                should_try_fallback = retryable
+                should_try_fallback = retryable or policy_blocked
                 break
 
             if not should_try_fallback:

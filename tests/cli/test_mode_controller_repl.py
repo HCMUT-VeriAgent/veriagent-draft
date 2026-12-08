@@ -273,6 +273,11 @@ def test_cli_argument_parser() -> None:
     assert args.max_steps == 25
     assert args.max_tokens == 800_000
     assert args.max_recon_steps == 6
+    assert args.max_duration_s == 1800
+    assert args.llm_timeout_s == 90.0
+    assert args.max_verify_steps is None
+    assert args.no_bootstrap_scoping is False
+    assert args.no_build_cache is False
 
     custom = parser.parse_args(
         [
@@ -284,8 +289,21 @@ def test_cli_argument_parser() -> None:
             "600000",
             "--max-recon-steps",
             "4",
+            "--max-verify-steps",
+            "65",
+            "--max-duration-s",
+            "2400",
+            "--llm-timeout-s",
+            "120",
+            "--no-bootstrap-scoping",
+            "--no-build-cache",
         ]
     )
     assert custom.scope == ["src/WellUpgradeable.sol"]
     assert custom.max_tokens == 600_000
     assert custom.max_recon_steps == 4
+    assert custom.max_verify_steps == 65
+    assert custom.max_duration_s == 2400
+    assert custom.llm_timeout_s == 120.0
+    assert custom.no_bootstrap_scoping is True
+    assert custom.no_build_cache is True

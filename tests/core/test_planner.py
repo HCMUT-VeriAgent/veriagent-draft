@@ -231,7 +231,8 @@ async def test_planner_retries_empty_tool_calls_with_required_tool_choice(
         )
         assert out.plan.status == PlanStatus.READY
         assert out.transition_hint is True
-        assert reasoning.tool_choices == ["required"]
+        # Planner enforces tool_choice="required" from attempt 0 (preventing text-only retries)
+        assert reasoning.tool_choices == ["required", "required"]
         assert len(reasoning.calls) == 2
         retry_msg = reasoning.calls[1]["messages"][-1]["content"]
         assert "request_phase_transition" in retry_msg

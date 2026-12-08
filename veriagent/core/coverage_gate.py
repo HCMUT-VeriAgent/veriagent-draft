@@ -7,6 +7,7 @@ Contains zero hard-coded tool or server names.
 from __future__ import annotations
 
 from veriagent.core.interfaces import IToolCatalog
+from veriagent.core.verdict_engine import is_valid_l3_poc_evidence
 from veriagent.memory.project_store import ProjectStore
 from veriagent.schemas import (
     AuditPhase,
@@ -109,10 +110,14 @@ class CoverageGate:
             hypothesis_id,
             audit_id=scoped_audit_id,
         )
-        has_verified_l3_poc = any(
+        has_verified_l3_poc = any(is_valid_l3_poc_evidence(ev) for ev in hyp_evidence)
+        has_verified_guard_proof = any(
             ev.evidence_type == EvidenceType.POC_TEST
-            and ev.content.get("passed") is True
             and ev.content.get("poc_lint_passed") is True
+            and ev.content.get("passed") is True
+            and (
+                ev.content.get("guard_proved") is True or bool(ev.content.get("reverted_at_guard"))
+            )
             for ev in hyp_evidence
         )
 
@@ -121,9 +126,10 @@ class CoverageGate:
 
         for spec in matrix:
             matching_runs = [r for r in runs if r.full_tool_name == spec.full_name]
-            if has_verified_l3_poc and spec.meta.capability in {
+            if (has_verified_l3_poc or has_verified_guard_proof) and spec.meta.capability in {
                 ToolCapability.STRUCTURE,
                 ToolCapability.STATIC,
+                ToolCapability.DYNAMIC,
                 ToolCapability.FUZZ,
             }:
                 item = CoverageItem(
@@ -132,7 +138,11 @@ class CoverageGate:
                     stage=spec.meta.stage,
                     satisfied=True,
                     status=ToolRunStatus.OK,
-                    reason="Reproduced at L3 via verified PoC",
+                    reason=(
+                        "Reproduced at L3 via verified PoC"
+                        if has_verified_l3_poc
+                        else "Valid guard proved via dynamic verification test"
+                    ),
                 )
             elif (
                 not matching_runs
@@ -299,9 +309,21 @@ class CoverageGate:
         if (
             tool_spec.meta.capability in {ToolCapability.DYNAMIC, ToolCapability.FUZZ}
             and not tool_spec.read_only_hint
-            and len(self._store.list_tool_runs(self._project_id)) >= 3
         ):
-            return (True, "")
+            recon_static_tools = {
+                t.full_name
+                for t in await self._catalog.list_tools(phase=AuditPhase.RECON)
+                if t.meta.capability == ToolCapability.STATIC
+            }
+            project_runs = self._store.list_tool_runs(self._project_id)
+            has_project_static_ok = any(
+                r.hypothesis_id is None
+                and r.status == ToolRunStatus.OK
+                and r.full_tool_name in recon_static_tools
+                for r in project_runs
+            )
+            if has_project_static_ok:
+                return (True, "")
 
         report = await self.check(hypothesis_id)
         blocking = [

@@ -531,3 +531,130 @@ async def test_fallback_models_recover_after_primary_502_and_skip_on_401(
         await c401.generate_with_tools("Sys", [{"role": "user", "content": "Hi"}], [])
     assert exc_401.value.status_code == 401
     assert tried_401 == ["gpt-6.1-terra"]
+    await c401.aclose()
+
+
+async def test_content_policy_400_falls_back_immediately_and_reuses_http_client() -> None:
+    tried_models: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = str(body["model"])
+        tried_models.append(model)
+        if model == "primary-model":
+            return httpx2.Response(
+                400,
+                json={"error": {"message": "Request blocked by content_policy violation"}},
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": "Handled by fallback", "tool_calls": []},
+                    }
+                ],
+                "usage": {"prompt_tokens": 15, "completion_tokens": 8},
+            },
+        )
+
+    async with LLMClient(
+        LlmConfig(
+            provider=LlmProviderFormat.OPENAI_COMPAT,
+            model_id="primary-model",
+            fallback_models=["fallback-model"],
+            max_retries=3,
+        ),
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        res1 = await client.generate_with_tools("Sys", [{"role": "user", "content": "PoC"}], [])
+        http_first = client._http_client
+        res2 = await client.generate_with_tools("Sys", [{"role": "user", "content": "PoC 2"}], [])
+        http_second = client._http_client
+
+    assert res1["model"] == "fallback-model"
+    assert res2["model"] == "fallback-model"
+    # Primary model tried ONCE per call (no wasted retry sleep on 400 policy block)
+    assert tried_models == ["primary-model", "fallback-model", "primary-model", "fallback-model"]
+    assert http_first is not None
+    assert http_first is http_second
+    assert client._http_client is None
+
+
+async def test_fallback_model_uses_active_model_pricing_and_prompt_cache_discount() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body["model"] == "expensive-primary":
+            return httpx2.Response(502, text="Bad gateway")
+        return httpx2.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": "OK", "tool_calls": []},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 200,
+                    "prompt_tokens_details": {"cached_tokens": 600},
+                },
+            },
+        )
+
+    async with LLMClient(
+        LlmConfig(
+            provider=LlmProviderFormat.OPENAI_COMPAT,
+            model_id="expensive-primary",
+            fallback_models=["gpt-4o-mini"],
+            max_retries=0,
+            input_cost_per_1m_usd=3.0,
+            output_cost_per_1m_usd=15.0,
+            fallback_pricing_per_1m_usd={"gpt-4o-mini": (0.15, 0.60)},
+        ),
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        res = await client.generate_with_tools("Sys", [{"role": "user", "content": "Hi"}], [])
+
+    assert res["model"] == "gpt-4o-mini"
+    assert res["usage"]["cached_input_tokens"] == 600
+    # Uncached 400 @ $0.15/1M + cached 600 @ $0.075/1M + output 200 @ $0.60/1M
+    expected_cost = round((400 * 0.15 + 600 * 0.075 + 200 * 0.60) / 1_000_000.0, 8)
+    assert res["usage"]["cost_usd"] == pytest.approx(expected_cost)
+
+    # Anthropic request marks last tool with cache_control=ephemeral
+    captured: dict[str, Any] = {}
+
+    def anth_handler(request: httpx2.Request) -> httpx2.Response:
+        captured.update(json.loads(request.content.decode("utf-8")))
+        return httpx2.Response(
+            200,
+            json={
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {
+                    "input_tokens": 1000,
+                    "cache_read_input_tokens": 500,
+                    "output_tokens": 50,
+                },
+            },
+        )
+
+    async with LLMClient(
+        LlmConfig(
+            provider=LlmProviderFormat.ANTHROPIC,
+            model_id="claude-sonnet-4",
+            input_cost_per_1m_usd=3.0,
+            output_cost_per_1m_usd=15.0,
+        ),
+        transport=httpx2.MockTransport(anth_handler),
+    ) as anth_client:
+        anth_res = await anth_client.generate_with_tools(
+            "Sys",
+            [{"role": "user", "content": "Hi"}],
+            [{"name": "alpha.scan", "description": "Scan", "input_schema": {}}],
+        )
+    assert captured["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert anth_res["usage"]["cached_input_tokens"] == 500

@@ -33,17 +33,18 @@ from veriagent.schemas import (
     ExecutionRequest,
     ExecutionResult,
     HypothesisStatus,
-    Impact,
-    Likelihood,
     LoopStage,
     LoopState,
     PlanningRequest,
     PlanStatus,
+    PlanStep,
     SessionStatus,
     ToolCapability,
     ToolRunStatus,
     ToolSpec,
     VulnerabilityHypothesis,
+    assess_impact_likelihood,
+    recommendation_for,
 )
 
 _NEXT_PHASE: dict[AuditPhase, AuditPhase] = {
@@ -164,6 +165,7 @@ class AgentLoop:
         project_id: str,
         approval_policy: IApprovalPolicy,
         trace_logger: TraceLogger | None = None,
+        bootstrap_scoping: bool = False,
     ) -> None:
         self._planner = planner
         self._orchestrator = orchestrator
@@ -175,13 +177,16 @@ class AgentLoop:
         self._project_id = project_id
         self._approval_policy = approval_policy
         self._trace_logger = trace_logger
+        self._bootstrap_scoping = bootstrap_scoping
 
         self._state = LoopState()
         self._total_tokens = 0
         self._total_cost_usd = 0.0
         self._verified_count = 0
         self._verify_non_poc_steps = 0
+        self._pending_poc_path: str | None = None
         self._poc_repair_counts: dict[str, int] = defaultdict(int)
+        self._corroborated_hypotheses: set[str] = set()
         self._verdicts: dict[str, VerdictDecision] = {}
 
     @property
@@ -206,7 +211,9 @@ class AgentLoop:
         self._total_cost_usd = 0.0
         self._verified_count = 0
         self._verify_non_poc_steps = 0
+        self._pending_poc_path = None
         self._poc_repair_counts.clear()
+        self._corroborated_hypotheses.clear()
         self._verdicts.clear()
 
     def set_phase(self, phase: AuditPhase) -> None:
@@ -248,6 +255,226 @@ class AgentLoop:
             return f"BUDGET_EXCEEDED: max_cost_usd={budget.max_cost_usd}"
         return None
 
+    async def _run_scoping_bootstrap(
+        self,
+        request: AuditTaskRequest,
+    ) -> tuple[int, str | None]:
+        """Deterministically execute SCOPING via MCP catalog schemas without spending LLM calls.
+
+        Discovers SCOPING tools purely from `IToolCatalog` metadata and JSON Schema parameter
+        names (zero hard-coded tool names): project lister (`root_dir`), file reader (`file_path`),
+        and build checker (`project_root`, non-read-only STRUCTURE).
+        """
+        budget = request.budget_config
+        scoping_tools = await self._catalog.list_tools(phase=AuditPhase.SCOPING)
+        if not scoping_tools:
+            return (0, None)
+
+        lister_spec: ToolSpec | None = None
+        reader_spec: ToolSpec | None = None
+        builder_spec: ToolSpec | None = None
+        for spec in scoping_tools:
+            props = spec.input_schema.get("properties", {})
+            if not isinstance(props, dict):
+                props = {}
+            if spec.read_only_hint and "root_dir" in props and lister_spec is None:
+                lister_spec = spec
+            elif spec.read_only_hint and "file_path" in props and reader_spec is None:
+                reader_spec = spec
+            elif (
+                not spec.read_only_hint
+                and spec.meta.capability == ToolCapability.STRUCTURE
+                and "project_root" in props
+                and builder_spec is None
+            ):
+                builder_spec = spec
+
+        async def _exec_bootstrap_step(
+            spec: ToolSpec,
+            params: dict[str, Any],
+            desc: str,
+        ) -> ExecutionResult | None:
+            if self._state.executed_steps >= budget.max_steps:
+                return None
+            step = PlanStep(description=desc, tool_name=spec.full_name, parameters=params)
+            decision = await self._approval_policy.approve(step, spec)
+            if decision.status == ApprovalStatus.DENIED:
+                return None
+            self._state.current_step_id = step.step_id
+            self._state.loop_stage = LoopStage.ACTING
+            res = await self._orchestrator.execute(
+                ExecutionRequest(
+                    audit_id=request.audit_id,
+                    step_id=step.step_id,
+                    tool_name=spec.full_name,
+                    parameters=params,
+                ),
+                current_phase=AuditPhase.SCOPING,
+            )
+            self._state.executed_steps += 1
+            self._state.phase_steps[AuditPhase.SCOPING] = (
+                self._state.phase_steps.get(AuditPhase.SCOPING, 0) + 1
+            )
+            self._state.workspace_epoch = self._orchestrator.workspace_epoch
+            self._state.loop_stage = LoopStage.OBSERVING
+            evs = extract_evidence_from_result(res, spec)
+            if evs:
+                res.evidence = evs
+            await self._context_manager.update_context(
+                ContextUpdateRequest(
+                    audit_id=request.audit_id,
+                    step_id=step.step_id,
+                    execution_result=res,
+                )
+            )
+            return res
+
+        steps_done = 0
+        discovered_files: list[str] = []
+
+        if lister_spec is not None:
+            list_res = await _exec_bootstrap_step(
+                lister_spec,
+                {"root_dir": "."},
+                "Bootstrap project file discovery",
+            )
+            if list_res is not None:
+                steps_done += 1
+                data = (
+                    list_res.output.data
+                    if list_res.output and isinstance(list_res.output.data, dict)
+                    else {}
+                )
+                raw_files = data.get("solidity_files")
+                if isinstance(raw_files, list):
+                    discovered_files = [str(f) for f in raw_files if isinstance(f, str)]
+
+        if reader_spec is not None:
+            files_to_read: list[str] = []
+            if request.scope:
+                for target in request.scope:
+                    norm_t = target.replace("\\", "/").strip().lstrip("./")
+                    matched = [
+                        f
+                        for f in discovered_files
+                        if f == norm_t
+                        or f.endswith(f"/{norm_t}")
+                        or f.rsplit("/", 1)[-1].lower() == norm_t.rsplit("/", 1)[-1].lower()
+                    ]
+                    if matched:
+                        for m in matched:
+                            if m not in files_to_read:
+                                files_to_read.append(m)
+                    elif norm_t.endswith(".sol") and norm_t not in files_to_read:
+                        files_to_read.append(norm_t)
+            else:
+                files_to_read = discovered_files[:3]
+
+            read_props = reader_spec.input_schema.get("properties", {})
+            for fpath in files_to_read[:4]:
+                rparams: dict[str, Any] = {"file_path": fpath}
+                if isinstance(read_props, dict) and "start_line" in read_props:
+                    rparams["start_line"] = 1
+                if isinstance(read_props, dict) and "end_line" in read_props:
+                    rparams["end_line"] = 250
+                r_res = await _exec_bootstrap_step(
+                    reader_spec,
+                    rparams,
+                    f"Bootstrap read target source {fpath}",
+                )
+                if r_res is not None:
+                    steps_done += 1
+
+        if builder_spec is not None:
+            b_res = await _exec_bootstrap_step(
+                builder_spec,
+                {"project_root": "."},
+                "Bootstrap initial project compilation check",
+            )
+            if b_res is not None:
+                steps_done += 1
+
+        if steps_done > 0:
+            self._state.current_phase = AuditPhase.RECON
+            self._verify_non_poc_steps = 0
+            self._pending_poc_path = None
+            scope_note = (
+                f" Focus strictly on in-scope targets: {', '.join(request.scope)}."
+                if request.scope
+                else ""
+            )
+            return (
+                steps_done,
+                f"SCOPING bootstrap completed ({steps_done} deterministic steps; 0 LLM calls); "
+                f"advanced to RECON.{scope_note}",
+            )
+        return (0, None)
+
+    async def _ensure_recon_static_scan_before_exit(
+        self,
+        request: AuditTaskRequest,
+    ) -> int:
+        """Before RECON cap forces exit, ensure project-level STATIC tools executed once."""
+        budget = request.budget_config
+        if self._state.executed_steps >= budget.max_steps:
+            return 0
+        recon_tools = await self._catalog.list_tools(phase=AuditPhase.RECON)
+        runs = self._store.list_tool_runs(self._project_id, audit_id=request.audit_id)
+        completed = {
+            r.full_tool_name
+            for r in runs
+            if r.status in {ToolRunStatus.OK, ToolRunStatus.NOT_APPLICABLE}
+        }
+        executed = 0
+        for spec in recon_tools:
+            if (
+                spec.meta.capability != ToolCapability.STATIC
+                or not spec.read_only_hint
+                or spec.full_name in completed
+            ):
+                continue
+            props = spec.input_schema.get("properties", {})
+            if not isinstance(props, dict) or "target_path" not in props:
+                continue
+            if self._state.executed_steps >= budget.max_steps:
+                break
+            params: dict[str, Any] = {"target_path": "."}
+            if request.scope and "scope_files" in props:
+                params["scope_files"] = list(request.scope)
+            step = PlanStep(
+                description=f"Auto-run required RECON static tool {spec.full_name}",
+                tool_name=spec.full_name,
+                parameters=params,
+            )
+            decision = await self._approval_policy.approve(step, spec)
+            if decision.status == ApprovalStatus.DENIED:
+                continue
+            res = await self._orchestrator.execute(
+                ExecutionRequest(
+                    audit_id=request.audit_id,
+                    step_id=step.step_id,
+                    tool_name=spec.full_name,
+                    parameters=params,
+                ),
+                current_phase=AuditPhase.RECON,
+            )
+            self._state.executed_steps += 1
+            self._state.phase_steps[AuditPhase.RECON] = (
+                self._state.phase_steps.get(AuditPhase.RECON, 0) + 1
+            )
+            evs = extract_evidence_from_result(res, spec)
+            if evs:
+                res.evidence = evs
+            await self._context_manager.update_context(
+                ContextUpdateRequest(
+                    audit_id=request.audit_id,
+                    step_id=step.step_id,
+                    execution_result=res,
+                )
+            )
+            executed += 1
+        return executed
+
     async def start_audit(self, request: AuditTaskRequest) -> AuditSessionOutput:
         """Run full autonomous 5-phase audit loop under BudgetConfig."""
         self.reset_state(AuditPhase.SCOPING)
@@ -257,6 +484,11 @@ class AgentLoop:
         consecutive_noops = 0
         consecutive_denials = 0
         max_denials = max(budget.max_plan_retries, 1)
+
+        if self._bootstrap_scoping and self._state.current_phase == AuditPhase.SCOPING:
+            _, bootstrap_fb = await self._run_scoping_bootstrap(request)
+            if bootstrap_fb:
+                feedback = bootstrap_fb
 
         while self._state.current_phase != AuditPhase.REPORT:
             exhausted = self._budget_exhausted_reason(budget, started_at)
@@ -279,9 +511,12 @@ class AgentLoop:
                         status=SessionStatus.PARTIAL_STOPPED,
                         termination_reason=reason,
                     )
+                if cur_phase == AuditPhase.RECON and self._bootstrap_scoping:
+                    await self._ensure_recon_static_scan_before_exit(request)
                 next_phase = _NEXT_PHASE[cur_phase]
                 self._state.current_phase = next_phase
                 self._verify_non_poc_steps = 0
+                self._pending_poc_path = None
                 self._context_manager.compact_history_on_phase_transition(
                     request.audit_id,
                     previous_phase=cur_phase,
@@ -429,6 +664,121 @@ class AgentLoop:
             HypothesisStatus.IN_PROGRESS,
         )
 
+    async def _corroborate_hypothesis_static_tools(
+        self,
+        audit_id: str,
+        hypothesis: VulnerabilityHypothesis,
+    ) -> int:
+        """Deterministically run read-only VERIFY static tools using cached RECON outputs.
+
+        Discovers static verification tools dynamically from `IToolCatalog` (zero hard-coded tool
+        names) so multi-engine `STATIC_ALERT` evidence is bound to `hypothesis_id` with 0 LLM
+        calls, enabling code-owned `L2 + >=2 independent static engines` verdicts.
+        """
+        if hypothesis.hypothesis_id in self._corroborated_hypotheses:
+            return 0
+        self._corroborated_hypotheses.add(hypothesis.hypothesis_id)
+
+        verify_tools = await self._catalog.list_tools(phase=AuditPhase.VERIFY)
+        static_tools = [
+            t
+            for t in verify_tools
+            if t.meta.capability == ToolCapability.STATIC and t.read_only_hint
+        ]
+        if not static_tools:
+            return 0
+
+        existing_hyp_runs = {
+            r.full_tool_name
+            for r in self._store.list_tool_runs(
+                self._project_id,
+                audit_id=audit_id,
+                hypothesis_id=hypothesis.hypothesis_id,
+            )
+            if r.status in {ToolRunStatus.OK, ToolRunStatus.NOT_APPLICABLE}
+        }
+        recon_static_names = {
+            t.full_name
+            for t in await self._catalog.list_tools(phase=AuditPhase.RECON)
+            if t.meta.capability == ToolCapability.STATIC
+        }
+        project_runs = self._store.list_tool_runs(self._project_id, audit_id=audit_id)
+        cached_uri_by_server: dict[str, str] = {}
+        for run in project_runs:
+            if (
+                run.hypothesis_id is None
+                and run.status == ToolRunStatus.OK
+                and run.resource_uri
+                and run.full_tool_name in recon_static_names
+            ):
+                cached_uri_by_server[run.server] = run.resource_uri
+
+        loc = hypothesis.target_location
+        corroborated = 0
+        for spec in static_tools:
+            if spec.full_name in existing_hyp_runs:
+                continue
+            props = spec.input_schema.get("properties")
+            if not isinstance(props, dict):
+                continue
+
+            params: dict[str, Any] = {}
+            if "target_path" in props:
+                params["target_path"] = "."
+            if "file" in props:
+                params["file"] = loc.file
+            elif "file_path" in props:
+                params["file_path"] = loc.file
+            if "contract" in props and loc.contract:
+                params["contract"] = loc.contract
+            if "function" in props and loc.function:
+                params["function"] = loc.function
+            if "line_start" in props and loc.line_start is not None:
+                params["line_start"] = loc.line_start
+            if "line_end" in props and loc.line_end is not None:
+                params["line_end"] = loc.line_end
+            if "cached_resource_uri" in props and spec.server in cached_uri_by_server:
+                params["cached_resource_uri"] = cached_uri_by_server[spec.server]
+
+            required = spec.input_schema.get("required") or []
+            if any(str(req) not in params for req in required):
+                continue
+
+            step = PlanStep(
+                description=f"Auto-corroborate static findings for {hypothesis.hypothesis_id}",
+                tool_name=spec.full_name,
+                parameters=params,
+                hypothesis_id=hypothesis.hypothesis_id,
+            )
+            decision = await self._approval_policy.approve(step, spec)
+            if decision.status == ApprovalStatus.DENIED:
+                continue
+
+            exec_res = await self._orchestrator.execute(
+                ExecutionRequest(
+                    audit_id=audit_id,
+                    step_id=step.step_id,
+                    tool_name=spec.full_name,
+                    parameters=params,
+                    hypothesis_id=hypothesis.hypothesis_id,
+                ),
+                current_phase=AuditPhase.VERIFY,
+                skip_stage_check=True,
+            )
+            evs = extract_evidence_from_result(exec_res, spec, fallback_location=loc)
+            if evs:
+                exec_res.evidence = evs
+            await self._context_manager.update_context(
+                ContextUpdateRequest(
+                    audit_id=audit_id,
+                    step_id=step.step_id,
+                    execution_result=exec_res,
+                )
+            )
+            corroborated += 1
+
+        return corroborated
+
     async def run_single_turn(
         self,
         audit_id: str,
@@ -456,10 +806,27 @@ class AgentLoop:
 
         available_tools = await self._catalog.list_tools(phase=cur_phase)
         if cur_phase == AuditPhase.VERIFY:
-            available_tools = [
-                t for t in available_tools if t.meta.capability != ToolCapability.STATIC
-            ]
-            if self._verify_non_poc_steps >= 3:
+            if active_hyp is not None and active_hyp.status == HypothesisStatus.IN_PROGRESS:
+                await self._corroborate_hypothesis_static_tools(audit_id, active_hyp)
+                cov_now = await self._coverage_gate.check(active_hyp.hypothesis_id)
+                satisfied_static = {
+                    item.tool_name
+                    for item in cov_now.items
+                    if item.satisfied and item.capability == ToolCapability.STATIC.value
+                }
+                available_tools = [
+                    t
+                    for t in available_tools
+                    if not (
+                        t.meta.capability == ToolCapability.STATIC
+                        and t.full_name in satisfied_static
+                    )
+                ]
+            else:
+                available_tools = [
+                    t for t in available_tools if t.meta.capability != ToolCapability.STATIC
+                ]
+            if self._verify_non_poc_steps >= 3 or self._pending_poc_path is not None:
                 poc_action_tools = [
                     t
                     for t in available_tools
@@ -570,6 +937,13 @@ class AgentLoop:
                 candidate_hyp_id = None
             hyp_id = candidate_hyp_id or (active_hyp.hypothesis_id if active_hyp else None)
             params = dict(step.parameters)
+            if (
+                scope
+                and tool_spec is not None
+                and "scope_files" in tool_spec.input_schema.get("properties", {})
+                and "scope_files" not in params
+            ):
+                params["scope_files"] = list(scope)
             if hyp_id is not None and "hypothesis_id" in params:
                 raw_param_hyp = params.get("hypothesis_id")
                 if not isinstance(raw_param_hyp, str) or (
@@ -609,13 +983,35 @@ class AgentLoop:
 
             # Rule-based Reflect (ADR D4)
             self._state.loop_stage = LoopStage.REFLECTING
-            if cur_phase == AuditPhase.VERIFY:
-                is_poc_progress = epoch_bumped or (
-                    tool_spec is not None
-                    and not tool_spec.read_only_hint
-                    and tool_spec.meta.capability in {ToolCapability.DYNAMIC, ToolCapability.FUZZ}
+            exec_data = (
+                exec_res.output.data
+                if exec_res.output is not None and isinstance(exec_res.output.data, dict)
+                else {}
+            )
+            ran_dynamic_exec = (
+                tool_spec is not None
+                and not tool_spec.read_only_hint
+                and tool_spec.meta.capability in {ToolCapability.DYNAMIC, ToolCapability.FUZZ}
+                and (
+                    "passed" in exec_data
+                    or "exit_code" in exec_data
+                    or "violated" in exec_data
+                    or exec_res.status in {ToolRunStatus.FAILED, ToolRunStatus.TIMEOUT}
                 )
-                if is_poc_progress:
+            )
+            wrote_untested_poc = (
+                exec_res.status == ToolRunStatus.OK
+                and not ran_dynamic_exec
+                and bool(exec_data.get("poc_path") or exec_data.get("bytes_written"))
+            )
+            if cur_phase == AuditPhase.VERIFY:
+                if ran_dynamic_exec:
+                    self._verify_non_poc_steps = 0
+                    self._pending_poc_path = None
+                elif wrote_untested_poc:
+                    rel_poc = str(exec_data.get("relative_path") or exec_data.get("poc_path") or "")
+                    self._pending_poc_path = rel_poc or None
+                elif epoch_bumped:
                     self._verify_non_poc_steps = 0
                 else:
                     self._verify_non_poc_steps += 1
@@ -648,12 +1044,54 @@ class AgentLoop:
                     if self._poc_repair_counts[hyp_id] > budget.max_poc_repairs:
                         hyp_obj = self._store.get_hypothesis(hyp_id)
                         if hyp_obj and hyp_obj.status == HypothesisStatus.IN_PROGRESS:
-                            self._store.update_hypothesis_status(
-                                hyp_id,
-                                HypothesisStatus.UNVERIFIED,
-                                unverified_reason="MAX_POC_REPAIRS_EXCEEDED",
+                            cov = await self._coverage_gate.check(hyp_id)
+                            scoped_aid = (
+                                self._store.get_hypothesis_audit_id(hyp_id)
+                                if hyp_obj.unverified_reason == "REVERIFY_AFTER_STALE"
+                                else None
                             )
-                        err_msg += " (max PoC repairs exceeded; marked UNVERIFIED)"
+                            runs = self._store.list_tool_runs(
+                                self._project_id,
+                                audit_id=scoped_aid,
+                                hypothesis_id=hyp_id,
+                            )
+                            evs = self._store.list_evidence_for_hypothesis(
+                                hyp_id,
+                                audit_id=scoped_aid,
+                            )
+                            verdict = self._verdict_engine.evaluate(
+                                hyp_obj,
+                                cov,
+                                runs,
+                                evs,
+                                unrecoverable_error="MAX_POC_REPAIRS_EXCEEDED",
+                            )
+                            if cov.complete and verdict.status in {
+                                HypothesisStatus.CONFIRMED,
+                                HypothesisStatus.REJECTED,
+                            }:
+                                self._store.update_hypothesis_status(
+                                    hyp_id,
+                                    verdict.status,
+                                    verification_level=verdict.verification_level,
+                                    clear_unverified_reason=True,
+                                )
+                                self._verdicts[hyp_id] = verdict
+                                self._verified_count += 1
+                                self._pending_poc_path = None
+                                err_msg += (
+                                    f" (max PoC repairs exceeded; concluded "
+                                    f"{verdict.status.value} at {verdict.verification_level})"
+                                )
+                            else:
+                                self._store.update_hypothesis_status(
+                                    hyp_id,
+                                    HypothesisStatus.UNVERIFIED,
+                                    verification_level=verdict.verification_level,
+                                    unverified_reason="MAX_POC_REPAIRS_EXCEEDED",
+                                )
+                                self._verdicts[hyp_id] = verdict
+                                err_msg += " (max PoC repairs exceeded; marked UNVERIFIED)"
 
                 feedback = err_msg
                 replan_required = True
@@ -664,10 +1102,38 @@ class AgentLoop:
                 and not tool_spec.read_only_hint
                 and cur_phase in {AuditPhase.HYPOTHESIS, AuditPhase.VERIFY}
             ):
-                feedback = (
-                    f"Side-effect step '{step.tool_name}' completed; "
-                    "re-plan next verification step."
-                )
+                if wrote_untested_poc:
+                    rel_poc = str(exec_data.get("relative_path") or exec_data.get("poc_path") or "")
+                    if exec_data.get("poc_lint_passed") is False:
+                        lint_fb = str(
+                            exec_data.get("lint_feedback")
+                            or exec_data.get("lint_violations")
+                            or "PoC lint issues detected"
+                        )
+                        feedback = (
+                            f"PoC written to '{rel_poc}' FAILED pre-lint ({lint_fb}). "
+                            "Fix the PoC violations immediately before running dynamic tests."
+                        )
+                    else:
+                        feedback = (
+                            f"PoC written to '{rel_poc}'; IMMEDIATELY execute the dynamic/fuzz "
+                            "verification tool on this file next (do not re-read files or "
+                            "overwrite before executing)."
+                        )
+                elif (
+                    ran_dynamic_exec
+                    and exec_data.get("passed") is False
+                    and exec_data.get("failure_summary")
+                ):
+                    feedback = (
+                        f"Dynamic verification '{step.tool_name}' ran but test failed: "
+                        f"{exec_data['failure_summary']}. Repair the PoC or inspect the guard."
+                    )
+                else:
+                    feedback = (
+                        f"Side-effect step '{step.tool_name}' completed; "
+                        "re-plan next verification step."
+                    )
                 if cur_phase == AuditPhase.VERIFY and self._verify_non_poc_steps >= 3:
                     feedback = f"{feedback} {self._verify_poc_nudge(available_tools, active_hyp)}"
                 replan_required = True
@@ -735,6 +1201,7 @@ class AgentLoop:
                     )
                     self._verdicts[refreshed.hypothesis_id] = verdict
                     self._verified_count += 1
+                    self._pending_poc_path = None
                     concluded_hypotheses.append(refreshed.hypothesis_id)
                     feedback = (
                         f"Hypothesis {refreshed.hypothesis_id} concluded as "
@@ -755,12 +1222,15 @@ class AgentLoop:
                 transition_hint=planner_out.transition_hint,
                 budget=budget,
                 replan_required=replan_required,
+                proposed_count=len(planner_out.hypothesis_proposals),
+                steps_executed=steps_executed,
             )
             if gate_feedback:
                 feedback = gate_feedback
             if transitioned_to is not None:
                 self._state.current_phase = transitioned_to
                 self._verify_non_poc_steps = 0
+                self._pending_poc_path = None
                 self._context_manager.compact_history_on_phase_transition(
                     audit_id,
                     previous_phase=cur_phase,
@@ -808,7 +1278,9 @@ class AgentLoop:
         )
         return (
             "VERIFY action required: stop reading/searching and immediately create a minimal "
-            f"PoC test file{hyp_hint}, then execute dynamic/fuzz verification.{tools_hint}"
+            f"PoC test file{hyp_hint}, then execute dynamic/fuzz verification (prefer passing "
+            "`test_contract_code` + `hypothesis_id` directly to the dynamic test runner in one "
+            f"step when supported).{tools_hint}"
         )
 
     async def _evaluate_phase_transition(
@@ -819,6 +1291,8 @@ class AgentLoop:
         transition_hint: bool,
         budget: BudgetConfig,
         replan_required: bool,
+        proposed_count: int = 0,
+        steps_executed: int = 0,
     ) -> tuple[AuditPhase | None, str | None]:
         if cur_phase == AuditPhase.SCOPING:
             if transition_hint and not replan_required:
@@ -837,7 +1311,8 @@ class AgentLoop:
             return (None, None)
 
         if cur_phase == AuditPhase.HYPOTHESIS:
-            if transition_hint and not replan_required:
+            should_advance = transition_hint or (proposed_count > 0 and steps_executed == 0)
+            if should_advance and not replan_required:
                 pending = self._store.get_hypotheses_requiring_verification(self._project_id)
                 if pending:
                     return (AuditPhase.VERIFY, "Transitioned HYPOTHESIS -> VERIFY")
@@ -902,18 +1377,24 @@ class AgentLoop:
             if not verdict.supporting_evidence_ids:
                 continue
 
+            impact, likelihood = assess_impact_likelihood(
+                hyp.vulnerability_type,
+                confirmed=(hyp.status == HypothesisStatus.CONFIRMED),
+                verification_level=(
+                    verdict.verification_level.value if verdict.verification_level else None
+                ),
+            )
             finding = self._verdict_engine.build_audit_finding(
                 hyp,
                 verdict,
                 title=f"{hyp.vulnerability_type.value} in {hyp.target_location.file}",
-                impact=Impact.HIGH if hyp.status == HypothesisStatus.CONFIRMED else Impact.MEDIUM,
-                likelihood=(
-                    Likelihood.HIGH if hyp.status == HypothesisStatus.CONFIRMED else Likelihood.LOW
-                ),
+                impact=impact,
+                likelihood=likelihood,
                 description=hyp.trigger_condition,
-                recommendation=(
-                    f"Mitigate {hyp.vulnerability_type.value} at "
-                    f"{hyp.target_location.file} ({hyp.target_location.function or 'contract'})."
+                recommendation=recommendation_for(
+                    hyp.vulnerability_type,
+                    file=hyp.target_location.file,
+                    function=hyp.target_location.function,
                 ),
             )
             if existing is not None:

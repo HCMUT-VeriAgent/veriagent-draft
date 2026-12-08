@@ -2,11 +2,14 @@
 
 import pytest
 from veriagent.schemas import (
+    VULNERABILITY_DEFAULT_RISK,
+    VULNERABILITY_RECOMMENDATION_MAP,
     VULNERABILITY_STANDARD_MAP,
     Impact,
     Likelihood,
     Severity,
     VulnerabilityType,
+    assess_impact_likelihood,
     compute_severity,
     is_valid_prefixed_id,
     new_audit_id,
@@ -16,6 +19,7 @@ from veriagent.schemas import (
     new_plan_id,
     new_run_id,
     new_step_id,
+    recommendation_for,
     standard_ids_for,
 )
 
@@ -66,3 +70,45 @@ def test_severity_matrix_complete(
     expected: Severity,
 ) -> None:
     assert compute_severity(impact, likelihood) == expected
+
+
+def test_assess_impact_likelihood_and_recommendations_cover_all_types() -> None:
+    for vtype in VulnerabilityType:
+        assert vtype in VULNERABILITY_DEFAULT_RISK
+        assert vtype in VULNERABILITY_RECOMMENDATION_MAP
+        rec = recommendation_for(vtype, file="src/Target.sol", function="exec")
+        assert "src/Target.sol (exec)" in rec
+        assert not rec.startswith("Mitigate ")
+
+    # Reentrancy L3 confirmed -> CRITICAL; L2 confirmed -> HIGH; unverified -> HIGH
+    assert (
+        compute_severity(
+            *assess_impact_likelihood(
+                VulnerabilityType.REENTRANCY, confirmed=True, verification_level="L3"
+            )
+        )
+        == Severity.CRITICAL
+    )
+    assert (
+        compute_severity(
+            *assess_impact_likelihood(
+                VulnerabilityType.REENTRANCY, confirmed=True, verification_level="L2"
+            )
+        )
+        == Severity.HIGH
+    )
+    assert (
+        compute_severity(
+            *assess_impact_likelihood(
+                VulnerabilityType.REENTRANCY, confirmed=False, verification_level="L1"
+            )
+        )
+        == Severity.HIGH
+    )
+
+    # Unchecked low-level call L3 confirmed -> HIGH (not CRITICAL)
+    imp, lik = assess_impact_likelihood(
+        VulnerabilityType.UNCHECKED_LOW_LEVEL_CALL, confirmed=True, verification_level="L3"
+    )
+    assert (imp, lik) == (Impact.MEDIUM, Likelihood.HIGH)
+    assert compute_severity(imp, lik) == Severity.HIGH
