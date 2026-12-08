@@ -198,3 +198,77 @@ def test_allows_solidity_04x_builtin_assert_on_balance_and_rejects_trivial() -> 
     """
     req_res = lint_poc_source(honest_04x_require)
     assert req_res.passed is True, req_res.violations
+
+
+def test_rejects_defensive_inverted_expect_revert_poc_and_allows_guard_mode() -> None:
+    basin_defensive = """
+    // SPDX-License-Identifier: MIT
+    pragma solidity ^0.8.20;
+    contract PoC_HYP_01 is WellUpgradeTest {
+        function test_UnprivilegedCallerCannotUpgradeProxy() public {
+            WellUpgradeable proxy = WellUpgradeable(proxyAddress);
+            address implementationBefore = proxy.getImplementation();
+            vm.prank(user);
+            vm.expectRevert();
+            proxy.upgradeTo(wellAddress);
+            assertEq(proxy.getImplementation(), implementationBefore);
+        }
+    }
+    """
+    exploit_res = lint_poc_source(basin_defensive, target_contract="WellUpgradeable")
+    assert exploit_res.passed is False
+    assert exploit_res.is_defensive_test is True
+    assert any(v.rule == "INVERTED_DEFENSIVE_TEST" for v in exploit_res.violations)
+
+    # Even if renamed to look like an exploit, vm.expectRevert on non-DoS call is rejected
+    sneaky_defensive = """
+    contract PoC_Sneaky is Test {
+        Vault vault;
+        function test_ExploitAccessControl() public {
+            vm.prank(attacker);
+            vm.expectRevert();
+            vault.withdraw(1 ether);
+            assertEq(address(vault).balance, 1 ether);
+        }
+    }
+    """
+    sneaky_res = lint_poc_source(sneaky_defensive, target_contract="Vault")
+    assert sneaky_res.passed is False
+    assert any(v.rule == "INVERTED_DEFENSIVE_TEST" for v in sneaky_res.violations)
+
+    # Legitimate DoS exploit: attacker poisons state FIRST, then victim call reverts
+    valid_dos = """
+    contract PoC_DoS is Test {
+        Vault vault;
+        function test_DoS_BricksWithdraw() public {
+            vault.poisonQueue();
+            vm.expectRevert();
+            vault.withdraw(1 ether);
+            assertGt(vault.queueLength(), 0);
+        }
+    }
+    """
+    dos_res = lint_poc_source(valid_dos, target_contract="Vault")
+    assert dos_res.passed is True, dos_res.violations
+
+    # Guard verification mode accepts defensive expectRevert test, rejects missing expectRevert
+    guard_ok = lint_poc_source(
+        basin_defensive,
+        target_contract="WellUpgradeable",
+        verify_guard=True,
+    )
+    assert guard_ok.passed is True, guard_ok.violations
+    assert guard_ok.is_defensive_test is True
+
+    no_revert = """
+    contract PoC_NoRevert is Test {
+        Vault vault;
+        function test_Check() public {
+            vault.withdraw(1 ether);
+            assertEq(address(vault).balance, 0);
+        }
+    }
+    """
+    guard_missing = lint_poc_source(no_revert, target_contract="Vault", verify_guard=True)
+    assert guard_missing.passed is False
+    assert any(v.rule == "MISSING_GUARD_REVERT_CHECK" for v in guard_missing.violations)

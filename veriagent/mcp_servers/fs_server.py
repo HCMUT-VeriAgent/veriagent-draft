@@ -29,6 +29,7 @@ from veriagent.mcp_servers.common import (
     run_subprocess_isolated,
     veriagent_meta,
 )
+from veriagent.mcp_servers.poc_lint import format_lint_violations, lint_poc_source
 
 DEFAULT_EXCLUDE_DIRS = frozenset(
     {".git", "node_modules", "lib", "out", "cache", "artifacts", ".veriagent", "__pycache__"}
@@ -606,16 +607,21 @@ async def write_poc(
         raise
 
     rel_path = target_file.relative_to(resolved_root).as_posix()
-    return _make_result(
-        {
-            "status": "ok",
-            "hypothesis_id": hypothesis_id,
-            "poc_path": str(target_file),
-            "relative_path": rel_path,
-            "bytes_written": len(encoded),
-            "sha256": digest,
-        }
-    )
+    lint_res = lint_poc_source(test_contract_code)
+    payload: dict[str, Any] = {
+        "status": "ok",
+        "hypothesis_id": hypothesis_id,
+        "poc_path": str(target_file),
+        "relative_path": rel_path,
+        "bytes_written": len(encoded),
+        "sha256": digest,
+        "poc_lint_passed": lint_res.passed,
+        "is_defensive_test": lint_res.is_defensive_test,
+    }
+    if not lint_res.passed:
+        payload["lint_violations"] = [v.model_dump() for v in lint_res.violations]
+        payload["lint_feedback"] = format_lint_violations(lint_res.violations)
+    return _make_result(payload)
 
 
 def main() -> None:

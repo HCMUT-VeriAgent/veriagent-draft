@@ -6,6 +6,7 @@
       "command": "python",
       "args": ["-m", "veriagent.mcp_servers.fs_server"],
       "env": {},
+      "phases": ["SCOPING", "RECON", "HYPOTHESIS", "VERIFY"],
       "enabled": true,
       "description": "Workspace-scoped file exploration, ripgrep search, AST symbol lookup, and isolated PoC writer"
     },
@@ -14,6 +15,7 @@
       "command": "python",
       "args": ["-m", "veriagent.mcp_servers.slither_server"],
       "env": {},
+      "phases": ["RECON", "VERIFY"],
       "enabled": true,
       "description": "Slither AST, inheritance/call graphs, project-level detectors, and hypothesis-level finding queries"
     },
@@ -22,6 +24,7 @@
       "command": "python",
       "args": ["-m", "veriagent.mcp_servers.w3goaudit_server"],
       "env": {},
+      "phases": ["RECON", "VERIFY"],
       "enabled": true,
       "description": "W3GoAudit Tree-sitter/WQL static scan, hypothesis queries, and auth/workflow semantic extraction"
     },
@@ -30,8 +33,9 @@
       "command": "python",
       "args": ["-m", "veriagent.mcp_servers.ocr_server"],
       "env": {},
-      "enabled": true,
-      "description": "Open Code Review rule-based anti-pattern and syntax scanner"
+      "phases": ["RECON", "VERIFY"],
+      "enabled": false,
+      "description": "Open Code Review rule-based anti-pattern and syntax scanner (enable once implemented)"
     },
     "foundry": {
       "transport": "stdio",
@@ -40,6 +44,7 @@
       "env": {
         "FOUNDRY_FFI": "false"
       },
+      "phases": ["SCOPING", "HYPOTHESIS", "VERIFY"],
       "enabled": true,
       "description": "Foundry compiler, PoC lint + forge test runner, fuzz/invariant testing, and storage layout inspection"
     },
@@ -48,8 +53,9 @@
       "command": "python",
       "args": ["-m", "veriagent.mcp_servers.onchain_server"],
       "env": {},
-      "enabled": true,
-      "description": "Read-only local Anvil fork inspection via cast call and cast storage (returns not_applicable if no OnchainTarget)"
+      "phases": ["VERIFY"],
+      "enabled": false,
+      "description": "Read-only local Anvil fork inspection via cast call and cast storage (enable once implemented)"
     },
     "echidna": {
       "transport": "stdio",
@@ -58,6 +64,7 @@
       "env": {
         "FOUNDRY_FFI": "false"
       },
+      "phases": ["VERIFY"],
       "enabled": false,
       "description": "Reference MCP plugin for Echidna property-based fuzzing (enable once plugin is scaffolded)"
     }

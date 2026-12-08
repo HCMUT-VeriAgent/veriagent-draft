@@ -54,6 +54,20 @@ _TRIVIAL_ASSERT_RE = re.compile(
 )
 
 _ANY_FN_RE = re.compile(r"\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_EXPECT_REVERT_RE = re.compile(
+    r"\bvm\s*\.\s*(?:expectRevert|expectPartialRevert)\s*\(",
+    re.MULTILINE,
+)
+_DEFENSIVE_TEST_NAME_RE = re.compile(
+    r"(?:cannot|is_?rejected|rejected|reverts?\b|blocked|prevented|prevents|"
+    r"protected|guarded|denied|disallowed|not_?vulnerable|fails_?on_?unauthorized|"
+    r"only_?owner_?enforced|access_?denied|^testfail)",
+    re.IGNORECASE,
+)
+_DOS_EXPLOIT_NAME_RE = re.compile(
+    r"(?:dos|denial|grief|brick|freeze|lock|stuck)",
+    re.IGNORECASE,
+)
 
 
 class PocLintViolation(BaseModel):
@@ -63,7 +77,15 @@ class PocLintViolation(BaseModel):
 
 class PocLintResult(BaseModel):
     passed: bool
+    is_defensive_test: bool = False
     violations: list[PocLintViolation] = Field(default_factory=list)
+
+
+def format_lint_violations(violations: list[PocLintViolation]) -> str:
+    """Format PoC lint violations into a concise, actionable string for LLM repair feedback."""
+    if not violations:
+        return ""
+    return "; ".join(f"[{v.rule}] {v.message}" for v in violations)
 
 
 def _strip_comments(source: str) -> str:
@@ -138,8 +160,16 @@ def lint_poc_source(
     *,
     target_contract: str | None = None,
     allow_privileged_prank: bool = False,
+    verify_guard: bool = False,
 ) -> PocLintResult:
-    """Lint Solidity PoC test code against ADR D3 honesty and safety rules."""
+    """Lint Solidity PoC test code against ADR D3 honesty and safety rules.
+
+    When `verify_guard=False` (default exploit verification), rejects inverted/defensive tests
+    that use `vm.expectRevert(...)` or defensive naming (`test_*Cannot*`, `test_*Rejected*`, etc.)
+    to prove a guard blocks the call, preventing false-positive L3 CONFIRMED verdicts.
+    When `verify_guard=True`, validates that the test honestly proves a guard revert (requires
+    `vm.expectRevert` and still enforces forbidden cheatcodes and target-contract calls).
+    """
     violations: list[PocLintViolation] = []
     clean = _strip_comments(source)
 
@@ -229,9 +259,68 @@ def lint_poc_source(
             )
         )
 
-    # 5. Require meaningful assertions referencing target state or balance
+    # 5. Detect inverted/defensive guard-proof tests (prevent L3 false positives)
+    has_expect_revert = bool(_EXPECT_REVERT_RE.search(combined_test_code))
+    defensive_names = [name for name, _ in test_bodies if _DEFENSIVE_TEST_NAME_RE.search(name)]
+
+    def _is_legitimate_dos_revert(fn_name: str, body: str) -> bool:
+        if not _DOS_EXPLOIT_NAME_RE.search(fn_name):
+            return False
+        rev_match = _EXPECT_REVERT_RE.search(body)
+        if rev_match is None:
+            return False
+        before_revert = body[: rev_match.start()]
+        prior_non_vm = [
+            m.group(0)
+            for m in non_vm_call_re.finditer(before_revert)
+            if m.group(1) not in {"vm", "console", "console2"}
+        ]
+        return len(prior_non_vm) > 0
+
+    non_dos_expect_revert_fns = [
+        name
+        for name, body in test_bodies
+        if _EXPECT_REVERT_RE.search(body) and not _is_legitimate_dos_revert(name, body)
+    ]
+    is_defensive_test = bool(defensive_names or non_dos_expect_revert_fns)
+
+    if verify_guard:
+        if not has_expect_revert:
+            violations.append(
+                PocLintViolation(
+                    rule="MISSING_GUARD_REVERT_CHECK",
+                    message=(
+                        "Guard verification mode (`verify_guard=true`) requires "
+                        "`vm.expectRevert(...)` proving the target guard blocks the attack"
+                    ),
+                )
+            )
+    elif is_defensive_test:
+        reasons: list[str] = []
+        if defensive_names:
+            reasons.append(f"defensive test name(s): {', '.join(defensive_names)}")
+        if non_dos_expect_revert_fns:
+            reasons.append(
+                "`vm.expectRevert(...)` wraps target call(s) in "
+                + ", ".join(non_dos_expect_revert_fns)
+            )
+        violations.append(
+            PocLintViolation(
+                rule="INVERTED_DEFENSIVE_TEST",
+                message=(
+                    "PoC appears to be an inverted/defensive guard test ("
+                    + "; ".join(reasons)
+                    + ") rather than an exploit reproduction. An exploit PoC must prove "
+                    "the attack SUCCEEDS without `vm.expectRevert`. If a valid guard actually "
+                    "blocks the attack, re-run with `verify_guard=true` so VerdictEngine marks "
+                    "the hypothesis REJECTED instead of false-positive CONFIRMED."
+                ),
+            )
+        )
+
+    # 6. Require meaningful assertions referencing target state or balance
     asserts = list(_ASSERT_RE.finditer(combined_test_code))
-    if not asserts:
+    if not asserts and not (verify_guard and has_expect_revert):
         violations.append(
             PocLintViolation(
                 rule="MISSING_ASSERTION",
@@ -240,7 +329,7 @@ def lint_poc_source(
                 ),
             )
         )
-    else:
+    elif asserts:
         meaningful_assert = False
         for a in asserts:
             args_text = a.group(1).strip()
@@ -268,4 +357,8 @@ def lint_poc_source(
                 )
             )
 
-    return PocLintResult(passed=len(violations) == 0, violations=violations)
+    return PocLintResult(
+        passed=len(violations) == 0,
+        is_defensive_test=is_defensive_test or (verify_guard and has_expect_revert),
+        violations=violations,
+    )

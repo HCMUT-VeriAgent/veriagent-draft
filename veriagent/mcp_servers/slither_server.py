@@ -24,6 +24,90 @@ from veriagent.schemas.ids import new_run_id
 
 NOISY_DETECTORS = frozenset({"naming-convention", "solc-version", "pragma", "dead-code"})
 NOISY_IMPACTS = frozenset({"Optimization"})
+_IMPACT_RANK: dict[str, int] = {"high": 0, "medium": 1, "low": 2, "informational": 3}
+_CONFIDENCE_RANK: dict[str, int] = {"high": 0, "medium": 1, "low": 2}
+_DOT_EDGE_RE = re.compile(r'"?([^"\n;]+?)"?\s*->\s*"?([^"\n;\[]+?)"?(?:\s*\[[^\]]*\])?\s*;?')
+
+
+def _matches_scope_files(file_path: str, scope_files: list[str] | None) -> bool:
+    if not scope_files or not file_path:
+        return False
+    norm_f = file_path.replace("\\", "/").strip().lstrip("./").lower()
+    base_f = norm_f.rsplit("/", 1)[-1]
+    stem_f = base_f[:-4] if base_f.endswith(".sol") else base_f
+    for raw in scope_files:
+        norm_s = raw.replace("\\", "/").strip().lstrip("./").lower()
+        if not norm_s:
+            continue
+        base_s = norm_s.rsplit("/", 1)[-1]
+        stem_s = base_s[:-4] if base_s.endswith(".sol") else base_s
+        if (
+            norm_f == norm_s
+            or norm_f.endswith(f"/{norm_s}")
+            or base_f == base_s
+            or stem_f == stem_s
+        ):
+            return True
+    return False
+
+
+def _summarize_call_graph_printers(
+    printers: list[dict[str, Any]],
+    *,
+    contract_filter: str | None = None,
+    scope_files: list[str] | None = None,
+    max_edges: int = 80,
+) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+    """Extract compact `{caller, callee}` edges from Slither call-graph printers without raw DOT."""
+    scope_tokens: set[str] = set()
+    if contract_filter:
+        scope_tokens.add(contract_filter.strip().lower())
+    for raw in scope_files or []:
+        base = raw.replace("\\", "/").strip().rsplit("/", 1)[-1].lower()
+        if base.endswith(".sol"):
+            base = base[:-4]
+        if base:
+            scope_tokens.add(base)
+
+    seen: set[tuple[str, str]] = set()
+    prioritized: list[dict[str, str]] = []
+    other: list[dict[str, str]] = []
+    summaries: list[dict[str, Any]] = []
+
+    for item in printers:
+        if not isinstance(item, dict):
+            continue
+        desc = str(item.get("description", "")).strip()
+        add_fields = item.get("additional_fields") or {}
+        dot_blob = ""
+        if isinstance(add_fields, dict):
+            for val in add_fields.values():
+                if isinstance(val, str) and "->" in val:
+                    dot_blob += "\n" + val
+        scan_text = f"{desc}\n{dot_blob}"
+
+        for match in _DOT_EDGE_RE.finditer(scan_text):
+            caller = match.group(1).strip().strip('"')
+            callee = match.group(2).strip().strip('"')
+            if not caller or not callee or len(caller) > 120 or len(callee) > 120:
+                continue
+            key = (caller, callee)
+            if key in seen:
+                continue
+            seen.add(key)
+            edge = {"caller": caller, "callee": callee}
+            combined_low = f"{caller} {callee}".lower()
+            if scope_tokens and any(tok in combined_low for tok in scope_tokens):
+                prioritized.append(edge)
+            else:
+                other.append(edge)
+
+        if len(summaries) < 5 and desc:
+            summaries.append({"description": desc[:260]})
+
+    edges = (prioritized + other)[:max_edges]
+    return edges, summaries
+
 
 artifact_store = ArtifactStore()
 server = MCPServer(name="slither", version="0.1.0", log_level="WARNING")
@@ -110,8 +194,8 @@ def filter_slither_detectors(
                     "function": function_name or None,
                     "lines": lines,
                 },
-                "description": str(item.get("description", "")).strip()[:500],
-                "key_elements": key_elements[:6],
+                "description": str(item.get("description", "")).strip()[:280],
+                "key_elements": key_elements[:5],
             }
         )
 
@@ -291,7 +375,11 @@ async def get_ast(file_path: str, ctx: Context[Any, Any]) -> types.CallToolResul
         timeout_s=60.0,
     ),
 )
-async def get_inheritance_graph(target_path: str, ctx: Context[Any, Any]) -> types.CallToolResult:
+async def get_inheritance_graph(
+    target_path: str = ".",
+    scope_files: list[str] | None = None,
+    ctx: Context[Any, Any] | None = None,
+) -> types.CallToolResult:
     roots = await _get_roots(ctx)
     try:
         resolved = resolve_within_roots(target_path, roots)
@@ -301,11 +389,25 @@ async def get_inheritance_graph(target_path: str, ctx: Context[Any, Any]) -> typ
             is_error=True,
         )
 
-    sol_files = (
-        [resolved]
-        if resolved.is_file() and resolved.suffix == ".sol"
-        else (sorted(resolved.rglob("*.sol")) if resolved.is_dir() else [])
-    )
+    excluded_dirs = {
+        ".git",
+        "node_modules",
+        "lib",
+        "out",
+        "cache",
+        "artifacts",
+        ".veriagent",
+    }
+    if resolved.is_file() and resolved.suffix == ".sol":
+        sol_files = [resolved]
+    elif resolved.is_dir():
+        sol_files = sorted(
+            p
+            for p in resolved.rglob("*.sol")
+            if p.is_file() and not (excluded_dirs & set(p.relative_to(resolved).parts))
+        )
+    else:
+        sol_files = []
     if not sol_files:
         return _make_result(
             {
@@ -314,17 +416,26 @@ async def get_inheritance_graph(target_path: str, ctx: Context[Any, Any]) -> typ
             }
         )
 
-    edges: list[dict[str, str]] = []
+    in_scope_edges: list[dict[str, str]] = []
+    other_edges: list[dict[str, str]] = []
     for sol in sol_files:
         ast = parse_solidity_ast_summary(sol)
+        rel_name = sol.name
+        is_scoped = _matches_scope_files(str(sol), scope_files)
         for contract in ast["contracts"]:
             for parent in contract["inherits"]:
-                edges.append({"child": contract["name"], "parent": parent, "file": sol.name})
+                edge = {"child": contract["name"], "parent": parent, "file": rel_name}
+                if is_scoped:
+                    in_scope_edges.append(edge)
+                else:
+                    other_edges.append(edge)
 
+    edges = (in_scope_edges + other_edges)[:100]
     return _make_result(
         {
             "status": "ok",
             "tool_version": detect_binary_version("slither"),
+            "edge_count": len(edges),
             "edges": edges,
         }
     )
@@ -342,8 +453,9 @@ async def get_inheritance_graph(target_path: str, ctx: Context[Any, Any]) -> typ
     ),
 )
 async def get_call_graph(
-    target_path: str,
+    target_path: str = ".",
     contract: str | None = None,
+    scope_files: list[str] | None = None,
     ctx: Context[Any, Any] | None = None,
 ) -> types.CallToolResult:
     roots = await _get_roots(ctx)
@@ -382,6 +494,12 @@ async def get_call_graph(
         )
 
     printers = parsed.get("results", {}).get("printers", []) or []
+    call_edges, printer_summaries = _summarize_call_graph_printers(
+        printers,
+        contract_filter=contract,
+        scope_files=scope_files,
+        max_edges=80,
+    )
     run_id = new_run_id()
     uri, digest = artifact_store.save_json("slither_call_graph.json", parsed, run_id=run_id)
     return _make_result(
@@ -390,7 +508,9 @@ async def get_call_graph(
             "tool_version": detect_binary_version("slither"),
             "contract_filter": contract,
             "printer_count": len(printers),
-            "printers": printers[:10],
+            "edge_count": len(call_edges),
+            "call_edges": call_edges,
+            "printer_summaries": printer_summaries,
             "resource_uri": uri,
             "sha256": digest,
         }
@@ -409,9 +529,11 @@ async def get_call_graph(
     ),
 )
 async def run_detectors(
-    target_path: str,
+    target_path: str = ".",
     detectors: list[str] | None = None,
     include_informational: bool = False,
+    scope_files: list[str] | None = None,
+    max_findings: int = 25,
     ctx: Context[Any, Any] | None = None,
 ) -> types.CallToolResult:
     roots = await _get_roots(ctx)
@@ -450,15 +572,36 @@ async def run_detectors(
             is_error=True,
         )
 
-    findings = filter_slither_detectors(parsed, include_informational=include_informational)
+    all_findings = filter_slither_detectors(parsed, include_informational=include_informational)
+    in_scope_count = sum(
+        1
+        for f in all_findings
+        if _matches_scope_files(str(f.get("location", {}).get("file", "")), scope_files)
+    )
+    all_findings.sort(
+        key=lambda f: (
+            0
+            if _matches_scope_files(str(f.get("location", {}).get("file", "")), scope_files)
+            else 1,
+            _IMPACT_RANK.get(str(f.get("impact", "")).lower(), 9),
+            _CONFIDENCE_RANK.get(str(f.get("confidence", "")).lower(), 9),
+            str(f.get("detector", "")),
+        )
+    )
+    cap = max(1, min(int(max_findings), 100))
+    selected = all_findings[:cap]
+
     run_id = new_run_id()
     uri, digest = artifact_store.save_json("slither_detectors.json", parsed, run_id=run_id)
     return _make_result(
         {
             "status": "ok",
             "tool_version": detect_binary_version("slither"),
-            "finding_count": len(findings),
-            "findings": findings,
+            "finding_count": len(selected),
+            "total_finding_count": len(all_findings),
+            "in_scope_finding_count": in_scope_count,
+            "truncated": len(all_findings) > len(selected),
+            "findings": selected,
             "resource_uri": uri,
             "sha256": digest,
         }
