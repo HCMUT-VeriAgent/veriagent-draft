@@ -1,63 +1,92 @@
-# Hướng dẫn chạy Smoke Test End-to-End thật (LLM thật + Contract thật)
+# Hướng dẫn chạy End-to-End thực tế (Autonomous & REPL)
 
-Tài liệu này hướng dẫn từng bước chạy phiên kiểm toán **End-to-End thật đầu tiên** trên Windows PowerShell: kết nối **LLM thật** (`temperature=0.0`, native tool-calling) qua `stdio` JSON-RPC tới các **MCP server thật** (`fs`, `slither`, `foundry`) để phát hiện, viết Foundry PoC vượt qua **PoC Lint**, chạy `forge test` xác minh mức **`L3` (`CONFIRMED`)**, và xuất báo cáo Markdown + JSON kèm chi phí từ `trace.jsonl`.
+Tài liệu này hướng dẫn từng bước chạy phiên kiểm toán **End-to-End thực tế** trên Windows PowerShell: kết nối **LLM thật** (`temperature=0.0`, native tool-calling, có hỗ trợ fallback model) qua `stdio` JSON-RPC tới **4 MCP server đã triển khai sẵn** (`fs`, `slither`, `w3goaudit`, `foundry`) trong [`mcp_servers.json`](../mcp_servers.json), để trinh sát, đối chiếu tĩnh đa động cơ, viết Foundry PoC vượt **PoC Lint**, chạy `forge test` xác minh mức **`L3` (`CONFIRMED`)**, và xuất báo cáo Markdown + JSON kèm telemetry từ `trace.jsonl`.
+
+> Tài liệu tổng quan kiến trúc: [`README.md`](../README.md) · Hợp đồng kiến trúc: [`docs/ADR-v2-accepted.md`](ADR-v2-accepted.md)
 
 ---
 
 ## 1. Điều kiện tiên quyết & Kiểm tra công cụ nhị phân
 
-Mở **PowerShell** tại thư mục gốc dự án (`c:\HCMUT\4. Senior\Specialized Project\test-project`):
+Mở **PowerShell** tại thư mục gốc dự án:
 
 ```powershell
-# 1. Đưa Foundry (forge, cast, anvil) vào PATH của phiên PowerShell hiện tại
-$env:PATH = "$env:USERPROFILE\.foundry\bin;$env:PATH"
+# 1. Đưa Foundry (forge, cast, anvil) và Go bin (w3goaudit) vào PATH của phiên hiện tại
+$env:PATH = "$env:USERPROFILE\.foundry\bin;$env:USERPROFILE\go\bin;$env:PATH"
 
-# 2. Đảm bảo solc-select đã cài và chọn đúng phiên bản solc cho hợp đồng mẫu (0.8.20)
+# 2. Cài/chọn phiên bản solc phù hợp cho Slither
+#    - Dùng 0.4.26 cho mẫu SmartBugs legacy (samples/smartbugs/simple_dao.sol)
+#    - Dùng 0.8.20 cho hợp đồng Solidity 0.8.x (tests/fixtures/vulnerable_vault.sol)
+solc-select install 0.4.26
 solc-select install 0.8.20
-solc-select use 0.8.20
+solc-select use 0.4.26
 
-# 3. Xác nhận đủ 4 công cụ thực thi
+# 3. Xác nhận các công cụ thực thi
 .\.venv\Scripts\python.exe --version
 forge --version
 slither --version
 solc --version
+w3goaudit version
 ```
 
-> **Lưu ý:** Nếu chưa cài editable package vào `.venv`, chạy:
-> ```powershell
-> python -m venv .venv
-> .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
-> ```
+Nếu chưa cài package Python hoặc binary ngoài:
+
+```powershell
+# Cài editable package & công cụ dev vào .venv
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+
+# Cài Slither + solc-select
+pip install slither-analyzer solc-select
+
+# Cài W3GoAudit (cần Go >= 1.22; binary nằm ở %USERPROFILE%\go\bin\w3goaudit.exe)
+go install github.com/th13vn/w3goaudit/cmd/w3goaudit@latest
+```
+
+> **Lưu ý:** `w3goaudit_server.py` tự dò binary theo thứ tự `W3GOAUDIT_BIN` → `PATH` → `GOBIN` → `GOPATH/bin` → `~/go/bin`, nên vẫn chạy được ngay cả khi bạn quên thêm `%USERPROFILE%\go\bin` vào `PATH`.
 
 ---
 
-## 2. Cấu hình LLM thật trong `.env` và nạp vào PowerShell
+## 2. Cấu hình LLM (Primary + Fallback) trong `.env`
 
-`veriagent/cli/main.py` đọc cấu hình LLM từ các biến môi trường sau:
+`veriagent/cli/main.py` **tự động nạp file `.env`** bằng `python-dotenv` (`override=False`, các biến đã đặt sẵn trên shell PowerShell sẽ ghi đè `.env`). Sao chép mẫu từ [`.env.example`](../.env.example):
 
-| Biến môi trường | Ý nghĩa | Ví dụ |
+```powershell
+Copy-Item .env.example .env
+```
+
+Các biến môi trường LLM được hỗ trợ trong mã nguồn:
+
+| Biến môi trường | Mặc định | Ý nghĩa |
 | --- | --- | --- |
-| `VERIAGENT_PROVIDER` | Định dạng API (`openai_compat` hoặc `anthropic`) | `openai_compat` |
-| `VERIAGENT_MODEL` | Model ID có hỗ trợ native tool-calling | `gpt-4o`, `gemini-2.5-pro`, `claude-3-7-sonnet-latest` |
-| `VERIAGENT_API_KEY` | API key của provider (fallback sang `OPENAI_API_KEY`) | `sk-...` |
-| `VERIAGENT_BASE_URL` | Base URL tùy chỉnh (để trống nếu dùng OpenAI/Anthropic gốc) | `https://generativelanguage.googleapis.com/v1beta/openai` |
+| `VERIAGENT_PROVIDER` | `openai_compat` | Định dạng API: `openai_compat` hoặc `anthropic`. |
+| `VERIAGENT_MODEL` | `gpt-4o` | Model ID chính (phải hỗ trợ native tool-calling). |
+| `VERIAGENT_API_KEY` | — | API key (fallback sang `OPENAI_API_KEY`). |
+| `VERIAGENT_BASE_URL` | OpenAI / Anthropic mặc định | Base URL tùy chỉnh (Gemini OpenAI-compatible, OpenRouter, gateway nội bộ…). |
+| `VERIAGENT_LLM_TIMEOUT_S` | `90.0` | Timeout HTTP (giây) cho mỗi lượt gọi LLM (có thể ghi đè bằng `--llm-timeout-s`). |
+| `VERIAGENT_MAX_RETRIES` | `3` | Số lần retry tối đa cho lỗi tạm thời (`5xx`, timeout, `429` rate-limit). |
+| `VERIAGENT_FALLBACK_MODELS` | `""` | Danh sách model dự phòng phân tách bằng dấu `,`, tự động chuyển khi model chính hết retry hoặc bị content/safety filter. |
+| `VERIAGENT_INPUT_COST_PER_1M_USD` | Tra bảng `MODEL_PRICING_PER_1M_USD` | Ghi đè đơn giá USD / 1M input tokens. |
+| `VERIAGENT_OUTPUT_COST_PER_1M_USD` | Tra bảng `MODEL_PRICING_PER_1M_USD` | Ghi đè đơn giá USD / 1M output tokens. |
 
-### Ví dụ nội dung file `.env`
+### Ví dụ cấu hình `.env`
 
-- **Phương án A — OpenAI gốc:**
+- **Phương án A — Gateway / Proxy có Fallback Model (giống `.env.example`):**
+  ```dotenv
+  VERIAGENT_PROVIDER=openai_compat
+  VERIAGENT_BASE_URL=https://api.modelapi.vn/v1
+  VERIAGENT_API_KEY=sk-xxxxxxxxxxxxxxxx
+  VERIAGENT_MODEL=gpt-6.2-astra
+  VERIAGENT_MAX_RETRIES=1
+  VERIAGENT_FALLBACK_MODELS=gpt-5.6-terra,gpt-6.1-terra,gpt-5.6-luna,gpt-6-astra
+  ```
+
+- **Phương án B — OpenAI gốc:**
   ```dotenv
   VERIAGENT_PROVIDER=openai_compat
   VERIAGENT_MODEL=gpt-4o
   VERIAGENT_API_KEY=sk-proj-xxxxxxxxxxxxxxxx
   VERIAGENT_BASE_URL=
-  ```
-
-- **Phương án B — Gemini (qua cổng OpenAI-compatible) hoặc OpenRouter:**
-  ```dotenv
-  VERIAGENT_PROVIDER=openai_compat
-  VERIAGENT_MODEL=gemini-2.5-pro
-  VERIAGENT_API_KEY=AIzaSyxxxxxxxxxxxxxxxx
-  VERIAGENT_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
   ```
 
 - **Phương án C — Anthropic Claude:**
@@ -68,235 +97,126 @@ solc --version
   VERIAGENT_BASE_URL=
   ```
 
-### Nạp `.env` vào phiên PowerShell hiện tại
+---
 
-Từ phiên bản hiện tại, `veriagent/cli/main.py` **tự động nạp file `.env`** ở thư mục làm việc hiện tại bằng `python-dotenv` (`override=False`, không ghi đè biến đã export sẵn trong shell). Bạn chỉ cần sao chép `.env.example` sang `.env` rồi điền `VERIAGENT_API_KEY`:
+## 3. Cấu hình MCP Registry (`mcp_servers.json`)
 
-```powershell
-Copy-Item .env.example .env
-```
-
-Nếu muốn nạp thủ công vào PowerShell để kiểm tra nhanh trước khi chạy (tùy chọn):
-
-```powershell
-Get-Content .env | ForEach-Object {
-    if ($_ -match '^\s*([^#][^=]+)=(.*)$') {
-        [System.Environment]::SetEnvironmentVariable($matches[1].Trim(), $matches[2].Trim(), 'Process')
-    }
-}
-Write-Host "Provider=$env:VERIAGENT_PROVIDER | Model=$env:VERIAGENT_MODEL | KeySet=$([bool]$env:VERIAGENT_API_KEY)"
-```
+[`mcp_servers.json`](../mcp_servers.json) ở thư mục gốc **đã sẵn sàng chạy trực tiếp** (không cần tạo file `mcp_servers.smoke.json` riêng):
+- **Đang bật (`"enabled": true`):** `fs`, `slither`, `w3goaudit`, `foundry` (mỗi server đều khai báo `"phases"` để `McpClientHub` áp dụng phase-aware lazy-start — ví dụ `slither` và `w3goaudit` chưa khởi động ở pha `SCOPING`).
+- **Đang tắt (`"enabled": false`):** `ocr`, `onchain`, `echidna` (các module/plugin mở rộng dự kiến).
+- `McpClientHub` tự ánh xạ `"command": "python"` sang đúng interpreter đang chạy (`.\.venv\Scripts\python.exe`).
 
 ---
 
-## 3. Tạo cấu hình MCP dành cho Smoke Test
+## 4. Chạy End-to-End ở chế độ Autonomous (`--mode autonomous`)
 
-Trong `mcp_servers.json` gốc, các server `w3goaudit`, `ocr`, `onchain` đang để `"enabled": true` nhưng hiện kho mã mới cài đặt 3 MCP server cốt lõi là `fs`, `slither`, và `foundry`. Vì `McpClientHub.list_tools()` khởi tạo toàn bộ server đang bật, bạn cần tạo một file cấu hình riêng trong `.veriagent/` (thư mục này đã có trong `.gitignore`) chỉ bật 3 server hiện có:
+### 4.1 Chạy trực tiếp trên tệp `.sol` đơn lẻ (`samples\smartbugs\simple_dao.sol`)
+
+CLI luôn sao chép mục tiêu vào workspace cô lập `.veriagent/workspaces/<audit_id>/workspace/` (không bao giờ sửa tệp gốc), tự động tạo `foundry.toml` (`auto_detect_solc = true`, `ffi = false`, `fs_permissions = []`) + `forge-std` offline, và tái sử dụng build cache tại `.veriagent/build_cache/` giữa các phiên:
 
 ```powershell
-New-Item -ItemType Directory -Force -Path .veriagent | Out-Null
+$env:PATH = "$env:USERPROFILE\.foundry\bin;$env:USERPROFILE\go\bin;$env:PATH"
+solc-select use 0.4.26
 
-@'
-{
-  "$schema": "https://modelcontextprotocol.io/schemas/mcp-servers.json",
-  "mcpServers": {
-    "fs": {
-      "transport": "stdio",
-      "command": "python",
-      "args": ["-m", "veriagent.mcp_servers.fs_server"],
-      "env": {},
-      "enabled": true,
-      "description": "Workspace-scoped file exploration, search, symbol lookup, and PoC writer"
-    },
-    "slither": {
-      "transport": "stdio",
-      "command": "python",
-      "args": ["-m", "veriagent.mcp_servers.slither_server"],
-      "env": {},
-      "enabled": true,
-      "description": "Slither AST, inheritance/call graphs, detectors, and finding queries"
-    },
-    "foundry": {
-      "transport": "stdio",
-      "command": "python",
-      "args": ["-m", "veriagent.mcp_servers.foundry_server"],
-      "env": {
-        "FOUNDRY_FFI": "false"
-      },
-      "enabled": true,
-      "description": "Foundry compiler, PoC lint + forge test runner, fuzzing, and storage layout"
-    }
-  }
-}
-'@ | Set-Content -Encoding UTF8 .veriagent\mcp_servers.smoke.json
+.\.venv\Scripts\python.exe -m veriagent.cli.main audit samples\smartbugs\simple_dao.sol `
+  --mode autonomous `
+  --db .veriagent\simple_dao.sqlite `
+  --max-steps 45 `
+  --max-recon-steps 6 `
+  --max-tokens 300000 `
+  --max-duration-s 600 `
+  --max-cost 1.0 `
+  --report-formats markdown json
 ```
 
-> `McpClientHub` tự động ánh xạ `"command": "python"` sang đúng interpreter đang chạy (`.\.venv\Scripts\python.exe`).
+Luồng thực thi thực tế qua 5 pha:
+1. **`SCOPING` (Deterministic Bootstrap — 0 LLM calls):** tự động chạy `fs.list_project` → `fs.read_file` → `foundry.compile_project` (tận dụng `.veriagent/build_cache/` nếu đã build trước đó), rồi tự chuyển sang `RECON`. *(Có thể tắt bằng `--no-bootstrap-scoping`.)*
+2. **`RECON`:** chạy các công cụ trinh sát & phân tích tĩnh cấp dự án (`slither.get_ast`, `slither.get_inheritance_graph`, `slither.get_call_graph`, `slither.run_detectors`, `w3goaudit.get_auth_and_workflows`, `w3goaudit.run_scan`). Nếu chạm `--max-recon-steps`, code tự chạy nốt các static tool còn thiếu trước khi chuyển pha.
+3. **`HYPOTHESIS`:** LLM gọi `propose_hypotheses` đề xuất các giả thuyết lỗ hổng kèm `target_location` và `trigger_condition`, sau đó hệ thống tự chuyển sang `VERIFY`.
+4. **`VERIFY`:**
+   - Tự động đối chiếu tĩnh đa động cơ (`slither.query_findings` & `w3goaudit.query_findings`) với `0` lượt LLM bằng `cached_resource_uri` từ `RECON` để gắn `STATIC_ALERT` vào `hypothesis_id`.
+   - Kiểm tra cấu trúc/phân quyền (`w3goaudit.get_auth_and_workflows` tạo `CODE_TRACE`), chạy PoC nguyên tử (`foundry.run_test` với `test_contract_code` + `hypothesis_id`, hoặc `fs.write_poc` → `foundry.run_test`).
+   - `poc_lint.py` kiểm tra trung thực trước khi chạy `forge test -vvvv --json`.
+   - `VerdictEngine` chốt `CONFIRMED` (`L3` nếu PoC tái hiện thành công, hoặc `L2` nếu có `CODE_TRACE` + `≥2` động cơ tĩnh độc lập `slither` + `w3goaudit`), `REJECTED` (nếu có guard proof như `verify_guard=true` hoặc `auth_verdict="protected"`), hoặc `UNVERIFIED`.
+5. **`REPORT`:** `AgentLoop.finalize_report()` tính `Impact × Likelihood → Severity` và khuyến nghị SWC/OWASP từ [`taxonomy.py`](../veriagent/schemas/taxonomy.py); `ReportGenerator` xuất báo cáo Markdown + JSON nguyên tử kèm telemetry từ `trace.jsonl`.
 
----
+### 4.2 Chạy trên thư mục dự án Foundry (có ưu tiên `--scope`)
 
-## 4. Chuẩn bị hợp đồng Foundry đầu tiên (`.veriagent/smoke_vault`)
-
-Không truyền trực tiếp thư mục `tests/fixtures/` vào CLI để tránh làm bẩn mã nguồn gốc khi MCP server `fs.write_poc` ghi bài test khai thác vào `test/veriagent_poc/`. Hãy tạo một Foundry project cô lập từ hợp đồng mẫu `vulnerable_vault.sol` (chứa lỗi **Reentrancy** ở hàm `Vault.withdraw`):
+Bạn có thể truyền trực tiếp đường dẫn bất kỳ dự án Foundry nào (hoặc tạo nhanh thư mục mẫu từ `tests\fixtures\vulnerable_vault.sol` dùng `solc 0.8.20`):
 
 ```powershell
-# 1. Tạo cấu trúc project Foundry cô lập
-New-Item -ItemType Directory -Force -Path .veriagent\smoke_vault\src, .veriagent\smoke_vault\test | Out-Null
+# Tùy chọn: tạo dự án mẫu 0.8.20 từ fixture
+New-Item -ItemType Directory -Force -Path .veriagent\smoke_vault\src | Out-Null
 Copy-Item tests\fixtures\vulnerable_vault.sol .veriagent\smoke_vault\src\Vault.sol -Force
 
-# 2. Tạo foundry.toml khớp phiên bản solc 0.8.20 và khóa FFI
-@'
-[profile.default]
-src = "src"
-out = "out"
-libs = ["lib"]
-test = "test"
-solc_version = "0.8.20"
-ffi = false
-'@ | Set-Content -Encoding UTF8 .veriagent\smoke_vault\foundry.toml
+$env:PATH = "$env:USERPROFILE\.foundry\bin;$env:USERPROFILE\go\bin;$env:PATH"
+solc-select use 0.8.20
 
-# 3. Cài đặt forge-std để PoC của LLM import được "forge-std/Test.sol"
-Push-Location .veriagent\smoke_vault
-forge install foundry-rs/forge-std --no-git
-forge build
-slither .
-Pop-Location
+.\.venv\Scripts\python.exe -m veriagent.cli.main audit .veriagent\smoke_vault `
+  --mode autonomous `
+  --scope src/Vault.sol `
+  --objective "Focus on fund-draining vulnerabilities in Vault.sol" `
+  --db .veriagent\smoke_vault.sqlite `
+  --max-steps 60 `
+  --max-recon-steps 6 `
+  --max-verify-steps 40 `
+  --max-tokens 500000 `
+  --max-duration-s 1200 `
+  --max-cost 2.0 `
+  --report-formats markdown json
 ```
-
-Nếu `forge build` trả về thành công và `slither .` in ra cảnh báo `reentrancy-eth` trên `Vault.withdraw(uint256)`, môi trường hợp đồng đã sẵn sàng 100%.
 
 ---
 
-## 5. Chạy Smoke Test End-to-End
+## 5. Chạy tương tác từng bước (`--mode repl`)
 
-Lưu ý: dự án gọi CLI qua module Python `.\.venv\Scripts\python.exe -m veriagent.cli.main` (chưa đăng ký binary `veriagent` toàn cục).
+Chế độ REPL cho phép kiểm toán viên kiểm soát trực tiếp từng lượt, phê duyệt mọi thao tác có side-effect qua `[REPL Gate]`, gọi trực tiếp MCP tool qua `/run`, và tận dụng bộ nhớ liên phiên `ProjectStore`.
 
-### Cách A — Chạy tự động hoàn toàn (`--mode autonomous`, khuyên dùng)
-
-```powershell
-.\.venv\Scripts\python.exe -m veriagent.cli.main audit .veriagent\smoke_vault `
-  --mode autonomous `
-  --mcp-config .veriagent\mcp_servers.smoke.json `
-  --db .veriagent\smoke_store.sqlite `
-  --max-steps 40 `
-  --max-cost 2.0 `
-  --report-dir .veriagent\smoke_vault\reports `
-  --report-formats markdown json
-```
-
-Trong quá trình chạy, VeriAgent sẽ tự động đi qua 5 pha:
-1. **`SCOPING`**: Liệt kê cấu trúc dự án (`fs.list_project`, `foundry.compile_project`).
-2. **`RECON`**: Quét toàn cục bằng tất cả tool có pha `RECON` (`slither.get_ast`, `slither.get_inheritance_graph`, `slither.get_call_graph`, `slither.run_detectors`).
-3. **`HYPOTHESIS`**: LLM gọi meta-tool `propose_hypotheses` đề xuất giả thuyết `REENTRANCY` tại `src/Vault.sol` (`Vault.withdraw`).
-4. **`VERIFY`**:
-   - Chạy đủ các nhóm capability bắt buộc theo thứ tự `stage` (`ICoverageGate`).
-   - Ghi file PoC vào `.veriagent/smoke_vault/test/veriagent_poc/` qua `fs.write_poc`.
-   - Kiểm tra trung thực qua `poc_lint.py` (chặn `vm.store`, `vm.etch`, `vm.ffi`, `vm.prank` giả mạo `owner`/`admin`) rồi chạy `forge test -vvvv --json` qua `foundry.run_test`.
-   - `VerdictEngine` tự động tính `verification_level = L3` và chốt `status = CONFIRMED`.
-5. **`REPORT`**: `ReportGenerator` kết xuất báo cáo Markdown + JSON kèm thống kê token/chi phí từ `trace.jsonl`.
-
-### Cách B — Chạy tương tác từng bước (`--mode repl`)
-
-Chế độ REPL cho phép kiểm toán viên điều khiển trực tiếp từng bước, kiểm tra trạng thái `ICoverageGate`, phê duyệt thủ công trước mọi tool có side-effect (`fs.write_poc`, `foundry.run_test`), và tận dụng bộ nhớ liên phiên `project_store.sqlite`.
-
-#### 1. Khởi chạy phiên REPL
+### 5.1 Khởi chạy REPL
 
 ```powershell
-.\.venv\Scripts\python.exe -m veriagent.cli.main audit .veriagent\smoke_vault `
+$env:PATH = "$env:USERPROFILE\.foundry\bin;$env:USERPROFILE\go\bin;$env:PATH"
+solc-select use 0.4.26
+
+.\.venv\Scripts\python.exe -m veriagent.cli.main audit samples\smartbugs\simple_dao.sol `
   --mode repl `
-  --mcp-config .veriagent\mcp_servers.smoke.json `
-  --db .veriagent\smoke_store.sqlite `
+  --db .veriagent\smartbugs_repl.sqlite `
   --max-steps 40 `
   --max-cost 2.0 `
-  --report-dir .veriagent\smoke_vault\reports `
   --report-formats markdown json
 ```
 
-> CLI tự động sao chép `.veriagent\smoke_vault` sang workspace cô lập `.veriagent\workspaces\<audit_id>\workspace\` (không sửa trực tiếp thư mục nguồn), đồng thời đồng bộ mã băm `sha256` của toàn bộ file `.sol` vào `--db`.
-
-#### 2. Bảng lệnh REPL đầy đủ (tại dấu nhắc `veriagent[<PHASE>]>`)
+### 5.2 Bảng lệnh tại dấu nhắc `veriagent[<PHASE>]>`
 
 | Lệnh | Chức năng | Ví dụ |
 | --- | --- | --- |
-| `/scope [files...]` | Xem hoặc đặt phạm vi ưu tiên rồi chạy 1 lượt lập kế hoạch | `/scope src/Vault.sol` |
-| `/hypo` hoặc `/hypo list` | Liệt kê tất cả giả thuyết đã lưu (kèm trạng thái `OPEN`, `CONFIRMED`, `STALE`...) | `/hypo list` |
-| `/hypo add <TYPE> <file> [fn] -- <trigger>` | Thêm giả thuyết thủ công vào `project_store.sqlite` (hệ thống tự cấp `HYP-...`) | `/hypo add REENTRANCY src/Vault.sol withdraw -- External call before state update` |
-| `/verify <hypothesis_id>` | Chuyển sang pha `VERIFY` và chạy 1 lượt xác minh cho giả thuyết chỉ định | `/verify HYP-01...` |
-| `/run <server.tool> <json_args>` | Gọi trực tiếp một MCP tool qua `Orchestrator` (ghi `ToolRun`, `Evidence` & `trace.jsonl`) | `/run slither.run_detectors {"target_path": "."}` |
-| `/status` | Đồng bộ lại hash `.sol`, hiển thị `phase`, `steps`, `epoch`, `tokens`, `cost`, `hypotheses`, `stale` và trạng thái `CoverageGate` | `/status` |
-| `<chỉ dẫn tự do>` | Gửi chỉ dẫn tự nhiên không bắt đầu bằng `/` để chạy 1 lượt agent | `Focus on reentrancy in withdraw() using read-only checks` |
-| `/report` | Chốt báo cáo (Markdown + JSON) và thoát REPL | `/report` |
-| `/quit` hoặc `/exit` | Thoát phiên REPL (vẫn chốt tổng kết phiên) | `/quit` |
+| `/scope [files...]` | Xem hoặc đặt phạm vi ưu tiên rồi chạy 1 lượt lập kế hoạch | `/scope src/simple_dao.sol` |
+| `/hypo` hoặc `/hypo list` | Liệt kê giả thuyết đã lưu (kèm trạng thái `OPEN`, `IN_PROGRESS`, `STALE`, `CONFIRMED`, `REJECTED`, `UNVERIFIED`) | `/hypo list` |
+| `/hypo add <TYPE> <file> [fn] -- <trigger>` | Thêm giả thuyết thủ công (hệ thống tự cấp `HYP-...`) | `/hypo add REENTRANCY src/simple_dao.sol withdraw -- External call before balance update` |
+| `/verify <hypothesis_id>` | Đồng bộ hash `.sol`, chuyển sang `VERIFY` và chạy 1 lượt xác minh cho giả thuyết chỉ định | `/verify HYP-01...` |
+| `/run <server.tool> <json_args>` | Gọi trực tiếp một MCP tool qua `Orchestrator` (ghi `ToolRun`, `Evidence` và `trace.jsonl`) | `/run w3goaudit.run_scan {"target_path": "."}` |
+| `/status` | Đồng bộ lại hash `.sol`, hiển thị `phase`, `executed_steps`, `workspace_epoch`, `tokens`, `cost`, `stale` và trạng thái `CoverageGate` | `/status` |
+| `<chỉ dẫn tự do>` | Gửi chỉ dẫn tự nhiên (không bắt đầu bằng `/`) vào `user_instruction` để chạy 1 lượt | `Analyze src/simple_dao.sol and propose hypotheses using propose_hypotheses` |
+| `/report` | Đồng bộ hash `.sol`, chốt báo cáo Markdown + JSON và thoát REPL | `/report` |
+| `/quit` hoặc `/exit` | Thoát REPL (vẫn chốt tổng kết phiên) | `/quit` |
 
-#### 3. Cơ chế phê duyệt Human-in-the-loop (`[y/n]` & `DENIED` re-plan)
+### 5.3 Cơ chế phê duyệt Human-in-the-loop (`[REPL Gate]` & `DENIED` re-plan)
 
-- **Tool read-only (`readOnlyHint=true`)** như `fs.read_file`, `slither.run_detectors`: được tự động phê duyệt (`APPROVED`).
-- **Tool có side-effect (`readOnlyHint=false`)** như `foundry.compile_project`, `fs.write_poc`, `foundry.run_test`: hệ thống xả bộ đệm bàn phím thừa (Windows TTY), dừng lại và hỏi:
+- **Tool read-only (`readOnlyHint=true`)** như `fs.read_file`, `slither.run_detectors`, `w3goaudit.run_scan`, `w3goaudit.get_auth_and_workflows`: tự động phê duyệt (`APPROVED`).
+- **Tool có side-effect (`readOnlyHint=false`)** như `foundry.compile_project`, `fs.write_poc`, `foundry.run_test`, `foundry.run_fuzz_invariant`: xả bộ đệm phím thừa trên Windows TTY rồi hỏi:
   ```text
   [REPL Gate] Execute side-effect tool 'foundry.run_test' (...)? [y/n]:
   ```
-  - Nhập `y` / `yes` rồi Enter: cho phép thực thi.
-  - Nhập `n` / `no` (hoặc kèm lý do `n: do not run forge yet`): lệnh **không bị thực thi**, hệ thống ghi nhận trạng thái `DENIED` và nạp lý do vào `execution_feedback` để lượt tiếp theo agent tự động re-plan bước thay thế.
-  - Nếu nhấn Enter rỗng, hệ thống hỏi lại để tránh từ chối nhầm do ký tự xuống dòng thừa khi copy/paste.
+  - Gõ `y` / `yes`: thực thi bước.
+  - Gõ `n` / `no` hoặc `n: <lý do>`: chặn bước (`DENIED`), nạp lý do vào `execution_feedback` để agent tự re-plan ở lượt tiếp theo.
 
-#### 4. Ví dụ thực tế: Chạy REPL trên SmartBugs (`samples\smartbugs\simple_dao.sol`)
+### 5.4 Kiểm chứng bộ nhớ liên phiên (`ProjectStore`) & phát hiện `STALE`
 
-File mẫu `samples\smartbugs\simple_dao.sol` (`pragma solidity ^0.4.2`, chứa lỗi **Reentrancy** ở `SimpleDAO.withdraw`) được CLI tự động copy và auto-scaffold Foundry offline (multi-solc `0.4.26` + `0.8.x` + vendored `forge-std`):
+1. **Phiên 1:** Chạy audit trên `--db .veriagent\smoke_vault.sqlite` và chốt finding (`CONFIRMED L3`).
+2. **Phiên 2 (mã nguồn không đổi):** Chạy lại trên cùng `--db`, gõ `/status` và `/hypo list` → `stale=0`, giả thuyết cũ giữ nguyên `CONFIRMED` (`complete=True`), được nạp vào context tầng L5 và không phải xác minh thừa lại.
+3. **Phiên 3 (sửa một tệp `.sol`):** Chỉnh sửa 1 dòng trong `src/Vault.sol`, chạy lại hoặc gõ `/status` → hệ thống phát hiện lệch mã băm `sha256`, tăng `workspace_epoch`, đánh dấu giả thuyết bị ảnh hưởng thành `STALE` (`complete=False`). Khi chạy `/verify <HYP-...>`, `CoverageGate` ép chạy lại kiểm chứng mới trên mã nguồn vừa sửa (`REVERIFY_AFTER_STALE`).
 
-```powershell
-# 1. Thiết lập PATH Foundry và solc 0.4.x cho Slither
-$env:PATH = "$env:USERPROFILE\.foundry\bin;$env:PATH"
-solc-select install 0.4.26
-solc-select use 0.4.26
-
-# 2. Khởi chạy phiên REPL trực tiếp trên file đơn .sol
-.\.venv\Scripts\python.exe -m veriagent.cli.main audit samples\smartbugs\simple_dao.sol `
-  --mode repl `
-  --mcp-config .veriagent\mcp_servers.smoke.json `
-  --db .veriagent\smartbugs_store.sqlite `
-  --max-steps 40 `
-  --max-cost 2.0 `
-  --report-dir .veriagent\smartbugs_reports `
-  --report-formats markdown json
-```
-
-Trong dấu nhắc REPL, bạn có thể chọn **1 trong 2 cách**:
-
-- **Cách 1 — Thêm giả thuyết nhanh và xác minh ngay:**
-  ```text
-  veriagent[SCOPING]> /scope src/simple_dao.sol
-  veriagent[SCOPING]> /hypo add REENTRANCY src/simple_dao.sol withdraw -- External call.value before credit[msg.sender] -= amount
-  veriagent[SCOPING]> /hypo list
-  veriagent[SCOPING]> /verify <HYP-...>
-  ```
-  *(Khi hiện `[REPL Gate]` cho `fs.write_poc` và `foundry.run_test`, gõ `y` rồi Enter; có thể gõ thêm chỉ dẫn tự do hoặc `/run foundry.run_test {"project_root": ".", "match_path": "test/veriagent_poc/PoC_<HYP-...>.t.sol", "hypothesis_id": "<HYP-...>"}` để chạy thẳng `forge test`)*
-  ```text
-  veriagent[VERIFY]> /status
-  veriagent[VERIFY]> /report
-  ```
-
-- **Cách 2 — Để VeriAgent tự suy luận & đề xuất giả thuyết qua các pha (`SCOPING` → `RECON` → `HYPOTHESIS`):**
-  ```text
-  veriagent[SCOPING]> Finish scoping and transition to RECON
-  veriagent[RECON]> Run all reconnaissance and static analysis tools on src/simple_dao.sol
-  veriagent[HYPOTHESIS]> Analyze src/simple_dao.sol and propose concrete vulnerability hypotheses using propose_hypotheses
-  veriagent[HYPOTHESIS]> /hypo list
-  veriagent[HYPOTHESIS]> /verify <HYP-...>
-  veriagent[VERIFY]> /report
-  ```
-
-#### 5. Kịch bản kiểm chứng bộ nhớ liên phiên (`project_store.sqlite`) & phát hiện `STALE`
-
-1. **Phiên 1 (tạo và lưu finding):** Khởi chạy lệnh REPL ở mục 1, chạy `/scope src/Vault.sol` → `/hypo add ...` → `/verify <HYP-...>` (bấm `y` để duyệt PoC) → `/report`. Finding (`CONFIRMED`, `L3`) và `Evidence` được lưu vào `.veriagent\smoke_store.sqlite`.
-2. **Phiên 2 (code chưa đổi):** Chạy lại đúng lệnh REPL trên cùng `--db .veriagent\smoke_store.sqlite`, gõ `/status` và `/hypo list`:
-   - `stale=0`, giả thuyết cũ giữ nguyên `CONFIRMED` (`complete=True`), được nạp lại vào context L5 và **không cần verify thừa lại**.
-3. **Phiên 3 (sửa 1 dòng trong `src/Vault.sol`):** Chỉnh sửa 1 dòng trong `.veriagent\smoke_vault\src\Vault.sol`, sau đó chạy lại REPL (hoặc gõ `/status` nếu sửa trực tiếp trong workspace đang mở):
-   - Hệ thống phát hiện thay đổi mã băm `sha256`, tăng `workspace_epoch`, và tự động chuyển giả thuyết liên quan sang `STALE` (`complete=False`).
-   - Khi chạy `/verify <HYP-...>`, `CoverageGate` không tái sử dụng kết quả/PoC cũ của Phiên 1 mà buộc chạy xác minh mới trên mã nguồn đã chỉnh sửa.
-
-#### 6. Chạy bộ test REPL tự động (offline, không tốn API key)
-
-Để kiểm chứng nhanh toàn bộ luồng REPL (bao gồm bộ nhớ liên phiên, phát hiện `STALE`, tất cả lệnh `/scope`, `/hypo`, `/verify`, `/run`, `/status`, `/report` và `DENIED` re-plan):
+Chạy kiểm thử REPL tự động offline (không cần API key):
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests/integration/test_repl_e2e.py tests/cli/test_mode_controller_repl.py -v
@@ -304,51 +224,44 @@ Trong dấu nhắc REPL, bạn có thể chọn **1 trong 2 cách**:
 
 ---
 
-## 6. Kiểm tra kết quả & Tiêu chí Pass của Smoke Test
+## 6. Kiểm tra kết quả & Tiêu chí Pass
 
-Sau khi lệnh kết thúc (exit code `0`), màn hình in ra JSON tổng kết có trường `"reports"`. Kiểm tra 4 đầu mục sau để xác nhận hệ thống đạt Smoke Test:
+Sau khi CLI kết thúc (exit code `0`), JSON trên `stdout` chứa khóa `"reports"` trỏ tới báo cáo Markdown và JSON. Kiểm tra 4 hạng mục sau:
 
-1. **Báo cáo kiểm toán (`.veriagent\smoke_vault\reports\<audit_id>_report.md` & `.json`):**
-   ```powershell
-   Get-ChildItem .veriagent\smoke_vault\reports
-   ```
-   - Có phát hiện `REENTRANCY` (`SWC-107`) tại `Vault::withdraw()`.
-   - `Status` là `CONFIRMED` và `Verification Level` là `L3` (hoặc `L2` + `L1` nếu PoC gặp giới hạn bước).
-   - Bảng **Evidence Cross-Check** có đầy đủ `resource_uri` (`veriagent://runs/...`) và mã băm `sha256`, không có dòng `MISSING`.
-   - Mục **Telemetry & Cost** hiển thị `Trace Available: True`, tổng số `LLM Calls`, `MCP Calls`, và `Tokens > 0`.
-
-2. **Mã nguồn PoC thật do Agent sinh ra (trong workspace cô lập của phiên audit):**
-   ```powershell
-   Get-ChildItem .veriagent\workspaces\*\workspace\test\veriagent_poc -ErrorAction SilentlyContinue
-   ```
-   Bạn có thể tự chạy lại độc lập để kiểm chứng:
+1. **Báo cáo kiểm toán (`<report-dir>/<audit_id>_report.md` & `.json`):**
+   - Trên `samples\smartbugs\simple_dao.sol`: kỳ vọng phát hiện `REENTRANCY` (`SWC-107`, `CRITICAL`, `L3 CONFIRMED`) và `UNCHECKED_LOW_LEVEL_CALL` (`SWC-104`, `HIGH`, `L3 CONFIRMED`) tại `SimpleDAO::withdraw()`, kèm khuyến nghị vá lỗi cụ thể theo SWC/OWASP.
+   - Bảng **Evidence Cross-Check** có đủ `resource_uri` (`veriagent://runs/...`) và `sha256`, không có mục `MISSING`.
+   - Mục **Telemetry & Cost** hiển thị `Trace Available: True`, `LLM Calls`, `MCP Calls`, `Tokens > 0`, `Total Cost (USD)`.
+2. **Mã nguồn PoC thật trong workspace cô lập:**
    ```powershell
    $latestWs = Get-ChildItem .veriagent\workspaces | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+   Get-ChildItem "$($latestWs.FullName)\workspace\test\veriagent_poc"
    Push-Location "$($latestWs.FullName)\workspace"
    forge test -vvv
    Pop-Location
    ```
-
 3. **Nhật ký truy vết (`trace.jsonl`):**
    ```powershell
-   Get-ChildItem .veriagent\workspaces\*\trace.jsonl | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+   $trace = Get-ChildItem .veriagent\workspaces\*\trace.jsonl | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+   Get-Content $trace | ConvertFrom-Json | Select-Object event_type, phase, model, full_tool_name, status, cached, error_code, input_tokens, output_tokens, latency_ms, duration_ms | Format-Table
    ```
-   Mỗi dòng JSONL ghi rõ `llm_call` (`model`, `temperature: 0.0`, `prompt_hash`, `input_tokens`, `output_tokens`, `latency_ms`) và `mcp_call` (`full_tool_name`, `args_hash`, `status`, `duration_ms`).
-
-4. **Kiểm tra tính tăng dần liên phiên (Incremental SQLite Store — tùy chọn):**
-   Chạy lại đúng lệnh ở Mục 5 lần thứ hai giữ nguyên `--db .veriagent\smoke_store.sqlite`: các file `.sol` không đổi mã băm `sha256` sẽ giữ nguyên kết quả trước đó trong `ProjectStore`, chứng minh cơ chế cache & incremental audit (ADR D6) hoạt động đúng.
+4. **Build cache & incremental DB:** Lần chạy thứ hai trên cùng hợp đồng sẽ báo `"build_cache_hit": true` trong `execution_summary`, và chạy trên cùng `--db` giữ nguyên các finding ở tệp không thay đổi.
 
 ---
 
 ## 7. Xử lý sự cố thường gặp (Troubleshooting)
 
-- **`ModuleNotFoundError: No module named 'veriagent.mcp_servers.w3goaudit_server'`**:
-  Bạn chưa truyền `--mcp-config .veriagent\mcp_servers.smoke.json` (đang dùng `mcp_servers.json` mặc định có bật các server chưa cài đặt).
+- **`W3GOAUDIT_NOT_FOUND` (`w3goaudit binary not found`)**:
+  Cài bằng `go install github.com/th13vn/w3goaudit/cmd/w3goaudit@latest`, thêm `$env:USERPROFILE\go\bin` vào `PATH` hoặc đặt biến `W3GOAUDIT_BIN`.
 - **Lỗi HTTP `401 Unauthorized` hoặc thiếu API Key**:
-  Cửa sổ PowerShell mới chưa chạy đoạn lệnh nạp `.env` ở Mục 2, hoặc bạn đặt `ANTHROPIC_API_KEY` thay vì `VERIAGENT_API_KEY` (CLI hiện chỉ đọc `VERIAGENT_API_KEY` và fallback sang `OPENAI_API_KEY`).
+  Kiểm tra file `.env` đã có `VERIAGENT_API_KEY` (hoặc `OPENAI_API_KEY`) chưa; CLI không đọc `ANTHROPIC_API_KEY`.
+- **Lỗi HTTP `429` / `502` / `503` hoặc content policy block**:
+  Cấu hình thêm `VERIAGENT_FALLBACK_MODELS` trong `.env` để `LLMClient` tự động định tuyến sang model dự phòng (với `429` hết quota/billing thì cần đổi key hoặc nạp gói).
 - **`FORGE_UNAVAILABLE` (`forge binary not found in PATH`)**:
-  Chạy lại `$env:PATH = "$env:USERPROFILE\.foundry\bin;$env:PATH"` trước khi gọi CLI.
-- **`slither` báo lỗi biên dịch `InvalidCompilation`**:
-  Kiểm tra phiên bản `solc` đang kích hoạt bằng `solc --version` và chuyển về phiên bản khớp pragma hợp đồng (`solc-select use 0.8.20`).
-- **Kết thúc ở trạng thái `PARTIAL_STOPPED` hoặc finding chỉ đạt `UNVERIFIED`**:
-  Tăng `--max-steps` lên `50–60` để LLM có đủ lượt sửa lỗi biên dịch/lint PoC (tối đa `max_poc_repairs = 3` lần sửa PoC cho mỗi giả thuyết), hoặc mở `.veriagent\workspaces\<audit_id>\trace.jsonl` xem bước MCP nào trả về `POC_LINT_FAILED` / `COMPILER_ERROR`.
+  Chạy `$env:PATH = "$env:USERPROFILE\.foundry\bin;$env:PATH"` trước khi gọi CLI.
+- **Slither báo `InvalidCompilation`**:
+  Chuyển `solc-select use <version>` cho khớp với `pragma solidity` của hợp đồng mục tiêu.
+- **`POC_LINT_FAILED` hoặc `NO_TESTS_MATCHED`**:
+  Xem trường `violations` hoặc `message` trong `trace.jsonl` (`POC_LINT_FAILED` chặn cheatcode cấm / thiếu gọi hàm mục tiêu / thiếu assert; `NO_TESTS_MATCHED` xảy ra khi hàm test không bắt đầu bằng `test` hoặc sai `match_test`).
+- **Kết thúc ở `PARTIAL_STOPPED` hoặc finding là `UNVERIFIED`**:
+  Tăng `--max-steps` / `--max-verify-steps` / `--max-duration-s`, kiểm tra `trace.jsonl` để xem bước nào bị `COMPILER_ERROR` hoặc `POC_LINT_FAILED` (tối đa `max_poc_repairs = 3` lượt sửa PoC cho mỗi giả thuyết).

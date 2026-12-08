@@ -25,14 +25,14 @@ Tài liệu này chốt toàn bộ các quyết định kiến trúc từ **D1 �
 - **Status:** ACCEPTED
 - **Quyết định:**
   - Thay thế mô hình `BaseAdapter` in-process và `tools/registry.py` tĩnh bằng **`core/mcp_hub.py` (`McpClientHub`)** đóng vai trò MCP Client quản lý vòng đời tiến trình con (stdio transport), đọc cấu hình từ `mcp_servers.json` và thực hiện chuẩn giao thức `initialize` → `tools/list` → `tools/call`.
-  - Tách bộ công cụ thành các MCP Server riêng biệt (sử dụng Python `mcp` SDK / FastMCP), đặt tên namespace `server.tool`:
-    1. `fs`: `list_project`, `read_file`, `search_code`, `find_symbol`, `write_poc`
-    2. `slither`: `get_ast`, `get_inheritance_graph`, `get_call_graph`, `run_detectors`, `query_findings`
-    3. `w3goaudit`: `run_scan`, `query_findings`, `get_auth_and_workflows`
-    4. `ocr`: `run_scan`
-    5. `foundry`: `compile_project`, `run_test`, `run_fuzz_invariant`, `get_storage_layout`
-    6. `onchain`: `anvil_fork_call`, `read_storage`
-    7. `echidna` *(plugin mở rộng chuẩn)*: `run_echidna`
+  - Tách bộ công cụ thành các MCP Server riêng biệt (sử dụng Python `mcp` SDK — `MCPServer` / FastMCP), đặt tên namespace `server.tool`:
+    1. `fs` *(đã triển khai, bật mặc định)*: `list_project`, `read_file`, `search_code`, `find_symbol`, `write_poc`
+    2. `slither` *(đã triển khai, bật mặc định)*: `get_ast`, `get_inheritance_graph`, `get_call_graph`, `run_detectors`, `query_findings`
+    3. `w3goaudit` *(đã triển khai, bật mặc định)*: `run_scan`, `query_findings`, `get_auth_and_workflows`
+    4. `ocr` *(dự kiến, `enabled: false`)*: `run_scan`
+    5. `foundry` *(đã triển khai, bật mặc định)*: `compile_project`, `run_test`, `run_fuzz_invariant`, `get_storage_layout`
+    6. `onchain` *(dự kiến, `enabled: false`)*: `anvil_fork_call`, `read_storage`
+    7. `echidna` *(plugin mở rộng chuẩn, dự kiến, `enabled: false`)*: `run_echidna`
   - **Cơ chế chịu lỗi & luồng dữ liệu MCP:**
     - Khởi động lười (lazy-start), health-check khi `initialize`, tự động restart tối đa 2 lần nếu server crash; nếu vẫn lỗi thì ghi nhận `ToolRun(status="ERROR")` để không treo phiên.
     - Áp dụng timeout phía client theo metadata `_meta.veriagent.timeout_s`; quá hạn sẽ gửi `notifications/cancelled` và hủy process group.
@@ -164,7 +164,7 @@ Tài liệu này chốt toàn bộ các quyết định kiến trúc từ **D1 �
 - **Quyết định:**
   - Cập nhật chữ ký các giao diện trong `veriagent/core/interfaces.py` để khép kín luồng dữ liệu và loại bỏ phụ thuộc vòng:
     - `IPlanning.create_plan(request: PlanningRequest) -> PlannerOutput` (chứa `plan`, `hypothesis_proposals`, `transition_hint`).
-    - Tách cơ chế phê duyệt thành `IApprovalPolicy.approve(step: PlanStep) -> ApprovalDecision` (`APPROVED`, `DENIED(feedback)`) tiêm (inject) vào `AgentLoop` cho hai chiến lược `AutonomousPolicy` và `ReplApprovalPolicy`.
+    - Tách cơ chế phê duyệt thành `IApprovalPolicy.approve(step: PlanStep, tool_spec: ToolSpec) -> ApprovalDecision` (`APPROVED`, `DENIED(feedback)`) tiêm (inject) vào `AgentLoop` cho hai chiến lược `AutonomousPolicy` và `ReplApprovalPolicy`.
     - Bổ sung `IToolCatalog.list_tools(phase: AuditPhase) -> List[ToolSpec]` nối từ `Planner` tới `McpClientHub`.
     - Bổ sung `ICoverageGate.check(hypothesis_id: str) -> CoverageReport`.
   - Chỉnh sửa sơ đồ thành phần (`diagram/agent_core.xml` và `system_component.xml`): đảo lại đúng chiều cung cấp/yêu cầu của `IAuditReport` (`ReportGenerator` cung cấp, `AgentLoop`/Application gọi), bổ sung kết nối `Planner → IToolCatalog` và `Orchestrator → ProjectStore`.
@@ -178,7 +178,7 @@ Tài liệu này chốt toàn bộ các quyết định kiến trúc từ **D1 �
   - **Sinh định danh hệ thống:** Toàn bộ khóa định danh (`audit_id`, `hypothesis_id`, `evidence_id`, `run_id`, `finding_id`, `step_id`) do hệ thống sinh tự động (ULID/UUID rút gọn có tiền tố); LLM chỉ tham chiếu lại các ID đã cấp.
   - **Taxonomy cố định:** Trường `vulnerability_type` sử dụng `Enum` chuẩn hóa (ánh xạ sang mã chuẩn `SWC`, `OWASP Smart Contract Top 10`, `DASP10`). Mức độ nghiêm trọng (`severity`) được tính bằng tra bảng ma trận `Impact × Likelihood` trong code.
   - **Thực thể `ToolRun` & Liên kết N–N:** Lưu trữ đầy đủ `ToolRun{run_id, server, tool, tool_version, args_hash, workspace_epoch, hypothesis_id?, status, resource_uri, sha256, duration_ms}`; tách quan hệ giữa `VulnerabilityHypothesis` và `Evidence` thành bảng liên kết nhiều-nhiều (`hypothesis_evidence`).
-  - **Máy trạng thái `HypothesisStatus`:** Thống nhất tập trạng thái `{OPEN, IN_PROGRESS, CONFIRMED, REJECTED, UNVERIFIED}` kèm hàm kiểm tra chuyển trạng thái hợp lệ trong code.
+  - **Máy trạng thái `HypothesisStatus`:** Thống nhất tập trạng thái `{OPEN, IN_PROGRESS, STALE, CONFIRMED, REJECTED, UNVERIFIED}` kèm hàm kiểm tra chuyển trạng thái hợp lệ (`validate_hypothesis_transition`) trong code.
 - **Giải quyết:** A4, A5, D-4, D-5 (v1).
 
 ---
@@ -245,3 +245,26 @@ Với trạng thái **ACCEPTED** cho toàn bộ D1–D14, thứ tự triển kha
 4. **Bước 4 — Storage & Observability:** Cài đặt `ProjectStore` SQLite (D6) và bộ ghi `trace.jsonl` (D13).
 5. **Bước 5 — AgentCore:** Cài đặt `Orchestrator`, `CoverageGate` (D2), `ContextManager`, `Planner` (D5), `AgentLoop` (D4) và `ModeController` / REPL (D12).
 6. **Bước 6 — Report & Evaluation Harness:** Cài đặt `ReportGenerator` và `veriagent/eval/` với 2 baselines để chạy thực nghiệm trên SmartBugs, Damn Vulnerable DeFi và báo cáo kiểm toán công bố (D8).
+
+---
+
+## 5. Trạng thái Hiện thực hóa & Đối chiếu Mã nguồn Hiện tại (Implementation Addendum)
+
+Bảng dưới đây đối chiếu trạng thái triển khai thực tế của từng quyết định D1–D14 trong mã nguồn hiện hành (xem chi tiết vận hành tại [`README.md`](../README.md) và [`docs/howtorun.md`](howtorun.md)):
+
+| ADR | Trạng thái | Module thực tế & Tinh chỉnh hiện hành |
+| --- | --- | --- |
+| **D1** | ✅ Đã triển khai lõi (4/7 servers) | `veriagent/core/mcp_hub.py` (`McpClientHub` có thêm **phase-aware lazy-start** theo `phases` trong `mcp_servers.json`), `veriagent/mcp_servers/{common,fs,slither,w3goaudit,foundry}_server.py`. Còn lại `ocr`, `onchain`, `echidna` đang `enabled: false`. |
+| **D2** | ✅ Đã triển khai | `veriagent/core/coverage_gate.py`, `veriagent/core/agent_loop.py`. Bổ sung đối chiếu tĩnh tự động ở `VERIFY` (`_corroborate_hypothesis_static_tools`, 0 LLM calls, tái dùng `cached_resource_uri` từ `RECON`) để luôn gắn `STATIC_ALERT` đa động cơ vào `hypothesis_id`. `tests/core/test_no_hardcoded_tools.py` kiểm chứng 0 hard-code trong `core/`. |
+| **D3** | ✅ Đã triển khai | `veriagent/core/verdict_engine.py`, `veriagent/mcp_servers/poc_lint.py`, `veriagent/mcp_servers/foundry_server.py`. Hỗ trợ `foundry.run_test(test_contract_code=..., hypothesis_id=...)` nguyên tử, `verify_guard=true` chứng minh guard (`REJECTED`, chặn nhận nhầm defensive test thành `L3`), và lỗi `NO_TESTS_MATCHED` khi chạy 0 test. |
+| **D4** | ✅ Đã triển khai | `veriagent/core/agent_loop.py`. Bổ sung **deterministic `SCOPING` bootstrap** (0 LLM call, tắt bằng `--no-bootstrap-scoping`), tự chuyển `HYPOTHESIS → VERIFY` sau `propose_hypotheses`, và tự đảm bảo chạy đủ static scan trước khi thoát `RECON` khi chạm trần bước. |
+| **D5** | ✅ Đã triển khai | `veriagent/core/planner.py`, `veriagent/core/context_manager.py`, `veriagent/llm/client.py`, `veriagent/prompts/l0_role_rules.md`..`l3_evidence_triage.md`. Ép `tool_choice="required"` từ lượt đầu, hỗ trợ `VERIAGENT_FALLBACK_MODELS` (kèm per-model pricing & content-policy fallback) và Anthropic prompt caching (`cache_control`). |
+| **D6** | ✅ Đã triển khai | `veriagent/memory/project_store.py` (SQLite 7 bảng, SHA-256 sync, `STALE` + `REVERIFY_AFTER_STALE`, atomic JSON snapshot). |
+| **D7** | ✅ Đã triển khai | `veriagent/schemas/budget.py` (`max_tokens=800_000`, `max_duration_s=1800`, `RECON=6`), `veriagent/core/context_manager.py` (`36_000` tokens + phase compaction), `veriagent/core/orchestrator.py` (tách `workspace_epoch` và `poc_epoch` để chỉnh sửa trong `test/veriagent_poc/` không phá cache `src/`, hỗ trợ tái sử dụng cache liên-hypothesis kèm stuck detection tách theo `hypothesis_id`). |
+| **D8** | ✅ Đã triển khai (thư viện) | `veriagent/eval/{datasets,baselines,matcher.py,metrics.py}` (`ChatOnlyBaseline`, `ManualToolsBaseline` lọc `RECON` static + `target_path` + location/detector lồng nhau, `N >= 3` `mean ± std`, `AblationConfig`). Chưa có subcommand CLI riêng. |
+| **D9** | ✅ Đã triển khai workspace / ⏳ `onchain` | `veriagent/cli/workspace.py` (copy cô lập, auto-scaffold offline với `vendored_copy` / `minimal_offline` gồm `console.sol`/`console2.sol`, content-addressed `.veriagent/build_cache/` hỗ trợ Windows `\\?\`), `FOUNDRY_FFI=false`, `fs_permissions=[]`. `OnchainTarget` đã có schema; `onchain_server.py` chưa triển khai. |
+| **D10** | ✅ Đã triển khai | `veriagent/core/interfaces.py` (11 `Protocol` `@runtime_checkable` phi chu trình). |
+| **D11** | ✅ Đã triển khai | `veriagent/schemas/{ids,taxonomy,entities,planning,execution}.py`. Bổ sung `VULNERABILITY_DEFAULT_RISK`, `assess_impact_likelihood()`, và `VULNERABILITY_RECOMMENDATION_MAP` / `recommendation_for()` cho cả 15 `VulnerabilityType`. |
+| **D12** | ✅ Đã triển khai | `veriagent/cli/mode_controller.py`, `veriagent/cli/policies.py` (`/scope`, `/hypo`, `/verify`, `/run`, `/status`, `/report`, `/quit`, `/exit`, `[REPL Gate]` hỗ trợ `n: <lý do>`). |
+| **D13** | ✅ Đã triển khai | `veriagent/memory/trace_logger.py` (`trace.jsonl`), `veriagent/report/generator.py` (`IAuditReport` Markdown + JSON + telemetry). |
+| **D14** | ⏳ Dự kiến | Thư mục `plugins/template_mcp_server/` và plugin mẫu `echidna` chưa tạo (`enabled: false` trong `mcp_servers.json`). |
