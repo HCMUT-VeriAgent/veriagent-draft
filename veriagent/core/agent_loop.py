@@ -937,12 +937,10 @@ class AgentLoop:
                 candidate_hyp_id = None
             hyp_id = candidate_hyp_id or (active_hyp.hypothesis_id if active_hyp else None)
             params = dict(step.parameters)
-            if (
-                scope
-                and tool_spec is not None
-                and "scope_files" in tool_spec.input_schema.get("properties", {})
-                and "scope_files" not in params
-            ):
+            schema_props = (
+                tool_spec.input_schema.get("properties", {}) if tool_spec is not None else {}
+            )
+            if scope and "scope_files" in schema_props and "scope_files" not in params:
                 params["scope_files"] = list(scope)
             if hyp_id is not None and "hypothesis_id" in params:
                 raw_param_hyp = params.get("hypothesis_id")
@@ -950,6 +948,20 @@ class AgentLoop:
                     self._store.get_hypothesis(raw_param_hyp) is None
                 ):
                     params["hypothesis_id"] = hyp_id
+            step_hyp = self._store.get_hypothesis(hyp_id) if hyp_id else active_hyp
+            if (
+                step_hyp is not None
+                and "vulnerability_type" in schema_props
+                and "vulnerability_type" not in params
+            ):
+                params["vulnerability_type"] = step_hyp.vulnerability_type.value
+            if (
+                step_hyp is not None
+                and step_hyp.target_location.contract
+                and "target_contract" in schema_props
+                and "target_contract" not in params
+            ):
+                params["target_contract"] = step_hyp.target_location.contract
             prev_epoch = self._orchestrator.workspace_epoch
             exec_res = await self._orchestrator.execute(
                 ExecutionRequest(

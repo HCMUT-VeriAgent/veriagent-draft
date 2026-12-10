@@ -19,6 +19,7 @@ When target scope file(s) or contract(s) are explicitly specified:
 - **HYPOTHESIS:** Prioritize proposing concrete vulnerability hypotheses targeting the in-scope files first. Only inspect parent/base or referenced contracts minimally when required to trace inherited state, modifiers, or external calls.
 - **VERIFY:** Prioritize verifying and writing PoCs for in-scope hypotheses first before touching out-of-scope targets.
 
-## Dynamic PoC Efficiency & Multi-Solc Tips
-- Prefer passing `test_contract_code` + `hypothesis_id` directly to the dynamic test runner in **one atomic call** (when supported by its schema) instead of splitting write and run across two turns.
-- When verifying legacy Solidity `0.4.x`/`0.5.x` contracts, author the PoC test in `pragma solidity ^0.8.20` using a minimal `interface ITarget { ... }` plus `vm.deployCode("File.sol:ContractName")` rather than direct cross-pragma `import`.
+## Dynamic Verification Efficiency & Multi-Solc Tips
+- Prefer passing `test_contract_code` + `hypothesis_id` (plus `target_contract` and `vulnerability_type` when supported by the tool schema) directly to the dynamic test runner in **one atomic call** instead of splitting write and run across two turns.
+- Always separate honest user/pool funds from the unprivileged test actor when verifying economic impact.
+- When verifying legacy Solidity `0.4.x`/`0.5.x` contracts, author the Foundry unit test in `pragma solidity ^0.8.20` using a minimal `interface ITarget { ... }` plus `vm.deployCode("File.sol:ContractName")` rather than direct cross-pragma `import`.

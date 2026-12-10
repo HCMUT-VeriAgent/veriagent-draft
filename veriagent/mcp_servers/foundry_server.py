@@ -313,10 +313,11 @@ async def compile_project(
 @server.tool(
     name="run_test",
     description=(
-        "Lint a Foundry PoC test (ADR D3) and run `forge test -vvvv --json` in sandbox. "
+        "Lint a Foundry verification test (ADR D3) and run `forge test -vvvv --json` in sandbox. "
         "Optionally provide `test_contract_code` + `hypothesis_id` to write, lint, and execute "
-        "atomically in one step. Set `verify_guard=true` ONLY when proving a valid guard blocks "
-        "the attack (`REJECTED`), never for exploit confirmation."
+        "atomically in one step, and `vulnerability_type` for class-specific PoC lint checks. "
+        "Set `verify_guard=true` ONLY when proving a valid guard blocks the trigger (`REJECTED`), "
+        "never for vulnerability confirmation."
     ),
     annotations=types.ToolAnnotations(read_only_hint=False, destructive_hint=False),
     meta=veriagent_meta(
@@ -335,6 +336,7 @@ async def run_test(
     verify_guard: bool = False,
     test_contract_code: str | None = None,
     hypothesis_id: str | None = None,
+    vulnerability_type: str | None = None,
     ctx: Context[Any, Any] | None = None,
 ) -> types.CallToolResult:
     roots = await _get_roots(ctx)
@@ -421,6 +423,7 @@ async def run_test(
         target_contract=target_contract,
         allow_privileged_prank=allow_privileged_prank,
         verify_guard=verify_guard,
+        vulnerability_type=vulnerability_type,
     )
     if not lint_result.passed:
         detail = format_lint_violations(lint_result.violations)

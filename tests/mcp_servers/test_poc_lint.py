@@ -272,3 +272,215 @@ def test_rejects_defensive_inverted_expect_revert_poc_and_allows_guard_mode() ->
     guard_missing = lint_poc_source(no_revert, target_contract="Vault", verify_guard=True)
     assert guard_missing.passed is False
     assert any(v.rule == "MISSING_GUARD_REVERT_CHECK" for v in guard_missing.violations)
+
+
+def test_trivial_assertion_rejects_constant_vars_and_tautologies_but_allows_state_derived() -> None:
+    const_var_poc = """
+    contract FakeConstAssert is Test {
+        Vault vault;
+        function test_FakeConst() public {
+            vault.withdraw(1 ether);
+            uint256 x = 1;
+            assertEq(x, 1);
+        }
+    }
+    """
+    res_const = lint_poc_source(const_var_poc, target_contract="Vault")
+    assert res_const.passed is False
+    assert any(v.rule == "TRIVIAL_ASSERTION" for v in res_const.violations)
+
+    self_eq_poc = """
+    contract SelfEqAssert is Test {
+        Vault vault;
+        function test_SelfEq() public {
+            vault.withdraw(1 ether);
+            uint256 bal = address(vault).balance;
+            assertEq(bal, bal);
+        }
+    }
+    """
+    res_self = lint_poc_source(self_eq_poc, target_contract="Vault")
+    assert res_self.passed is False
+    assert any(v.rule == "TRIVIAL_ASSERTION" for v in res_self.violations)
+
+    propagated_poc = """
+    contract PropagatedStateAssert is Test {
+        Vault vault;
+        address actor = address(0xBEEF);
+        function test_NetProfit() public {
+            uint256 beforeBal = address(actor).balance;
+            vm.prank(actor);
+            vault.withdraw(1 ether);
+            uint256 afterBal = address(actor).balance;
+            uint256 profit = afterBal - beforeBal;
+            assertGt(profit, 1 ether);
+        }
+    }
+    """
+    res_ok = lint_poc_source(propagated_poc, target_contract="Vault")
+    assert res_ok.passed is True, res_ok.violations
+
+
+def test_vulnerability_type_specific_lint_rules() -> None:
+    # 1. REENTRANCY: requires active callback (not absent and not empty)
+    no_cb_reentrancy = """
+    contract NoCbReentrancy is Test {
+        Vault vault;
+        function test_Reentrancy() public {
+            vault.withdraw(1 ether);
+            assertEq(address(vault).balance, 0);
+        }
+    }
+    """
+    res_no_cb = lint_poc_source(
+        no_cb_reentrancy, target_contract="Vault", vulnerability_type="REENTRANCY"
+    )
+    assert res_no_cb.passed is False
+    assert any(v.rule == "MISSING_REENTRANCY_CALLBACK" for v in res_no_cb.violations)
+
+    empty_cb_reentrancy = """
+    contract EmptyCbReentrancy is Test {
+        Vault vault;
+        receive() external payable {}
+        function test_Reentrancy() public {
+            vault.withdraw(1 ether);
+            assertEq(address(vault).balance, 0);
+        }
+    }
+    """
+    res_empty_cb = lint_poc_source(
+        empty_cb_reentrancy, target_contract="Vault", vulnerability_type="REENTRANCY"
+    )
+    assert res_empty_cb.passed is False
+    assert any(v.rule == "MISSING_REENTRANCY_CALLBACK" for v in res_empty_cb.violations)
+
+    valid_cb_reentrancy = """
+    contract ActiveCbReentrancy is Test {
+        Vault vault;
+        receive() external payable {
+            if (address(vault).balance >= 1 ether) {
+                vault.withdraw(1 ether);
+            }
+        }
+        function test_Reentrancy() public {
+            vault.deposit{value: 1 ether}();
+            vault.withdraw(1 ether);
+            assertEq(address(vault).balance, 0);
+        }
+    }
+    """
+    res_active_cb = lint_poc_source(
+        valid_cb_reentrancy, target_contract="Vault", vulnerability_type="REENTRANCY"
+    )
+    assert res_active_cb.passed is True, res_active_cb.violations
+
+    # Solidity 0.4.x unnamed fallback and ERC-721 hook callbacks are recognized
+    legacy_cb_reentrancy = """
+    pragma solidity ^0.4.26;
+    contract LegacyAttacker {
+        SimpleDAO dao;
+        function() payable {
+            dao.withdraw(1 ether);
+        }
+    }
+    contract PoC_Legacy {
+        SimpleDAO dao;
+        function test_Reentrancy() public {
+            dao.withdraw(1 ether);
+            assert(address(dao).balance == 0);
+        }
+    }
+    """
+    res_legacy_cb = lint_poc_source(
+        legacy_cb_reentrancy, target_contract="SimpleDAO", vulnerability_type="REENTRANCY"
+    )
+    assert res_legacy_cb.passed is True, res_legacy_cb.violations
+
+    erc721_cb_reentrancy = """
+    contract NftAttacker {
+        Vault vault;
+        function onERC721Received(
+            address, address, uint256, bytes calldata
+        ) external returns (bytes4) {
+            vault.claim();
+            return this.onERC721Received.selector;
+        }
+    }
+    contract PoC_Nft is Test {
+        Vault vault;
+        function test_NftReentrancy() public {
+            vault.claim();
+            assertGt(vault.minted(), 1);
+        }
+    }
+    """
+    res_erc721_cb = lint_poc_source(
+        erc721_cb_reentrancy, target_contract="Vault", vulnerability_type="REENTRANCY"
+    )
+    assert res_erc721_cb.passed is True, res_erc721_cb.violations
+
+    # 2. DENIAL_OF_SERVICE: allows 2-step poison + expectRevert even without `dos` in name,
+    #    but still rejects bare expectRevert without a prior setup call.
+    dos_without_name = """
+    contract DosWithoutName is Test {
+        Vault vault;
+        function test_VictimPayoutFails() public {
+            vault.registerRevertingRecipient();
+            vm.prank(address(0xCAFE));
+            vm.expectRevert();
+            vault.distribute();
+            assertGt(address(vault).balance, 0);
+        }
+    }
+    """
+    res_dos_ok = lint_poc_source(
+        dos_without_name, target_contract="Vault", vulnerability_type="DENIAL_OF_SERVICE"
+    )
+    assert res_dos_ok.passed is True, res_dos_ok.violations
+
+    bare_revert_dos = """
+    contract BareRevertDos is Test {
+        Vault vault;
+        function test_VictimPayoutFails() public {
+            vm.expectRevert();
+            vault.distribute();
+            assertGt(address(vault).balance, 0);
+        }
+    }
+    """
+    res_dos_bad = lint_poc_source(
+        bare_revert_dos, target_contract="Vault", vulnerability_type="DENIAL_OF_SERVICE"
+    )
+    assert res_dos_bad.passed is False
+    assert any(v.rule == "INVERTED_DEFENSIVE_TEST" for v in res_dos_bad.violations)
+
+    # 3. SIGNATURE_REPLAY: requires at least 2 calls (or a loop)
+    single_sig_call = """
+    contract SingleSig is Test {
+        Vault vault;
+        function test_Replay() public {
+            vault.claimWithSig(hex"01");
+            assertEq(address(vault).balance, 0);
+        }
+    }
+    """
+    res_sig_bad = lint_poc_source(
+        single_sig_call, target_contract="Vault", vulnerability_type="SIGNATURE_REPLAY"
+    )
+    assert res_sig_bad.passed is False
+    assert any(v.rule == "MISSING_REPLAY_EXECUTION" for v in res_sig_bad.violations)
+
+    double_sig_call = """
+    contract DoubleSig is Test {
+        Vault vault;
+        function test_Replay() public {
+            vault.claimWithSig(hex"01");
+            vault.claimWithSig(hex"01");
+            assertEq(address(vault).balance, 0);
+        }
+    }
+    """
+    res_sig_ok = lint_poc_source(
+        double_sig_call, target_contract="Vault", vulnerability_type="SIGNATURE_REPLAY"
+    )
+    assert res_sig_ok.passed is True, res_sig_ok.violations

@@ -42,8 +42,8 @@ _PRANK_RE = re.compile(
     re.MULTILINE,
 )
 
-_ASSERT_RE = re.compile(
-    r"\b(?:assert(?:True|False|Eq|NotEq|Gt|Ge|Lt|Le|ApproxEqAbs|ApproxEqRel)?|require)"
+_ASSERT_CALL_RE = re.compile(
+    r"\b(assert(?:True|False|Eq|NotEq|Gt|Ge|Lt|Le|ApproxEqAbs|ApproxEqRel)?|require)"
     r"\s*\(([^;]+)\);",
     re.DOTALL,
 )
@@ -52,6 +52,49 @@ _TRIVIAL_ASSERT_RE = re.compile(
     r"^\s*(?:true|1\s*==\s*1|0\s*==\s*0|true\s*,\s*true)\s*(?:,.*)?$",
     re.IGNORECASE,
 )
+
+_ASSIGN_RE = re.compile(
+    r"(?:\b(?:uint\d*|int\d*|address|bool|bytes\d*|string|var)\s+(?:memory\s+|calldata\s+)?)?"
+    r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);",
+    re.DOTALL,
+)
+
+_CALLBACK_KEYWORD_RE = re.compile(
+    r"(?:\b(receive|fallback)\s*\([^)]*\)|\bfunction\s*\(\s*\))[^{;]*\{",
+    re.DOTALL,
+)
+_NAMED_CALLBACK_RE = re.compile(
+    r"(?:onERC721Received|onERC1155(?:Batch)?Received|tokensReceived|tokensToSend|"
+    r"uniswapV2Call|uniswapV3(?:Swap|Mint|Flash)Callback|pancakeCall|"
+    r"executeOperation|onFlashLoan|receiveFlashLoan|flashLoanCallback|"
+    r"(?:received|callback)$)",
+    re.IGNORECASE,
+)
+_SOLIDITY_KEYWORDS = frozenset(
+    {
+        "if",
+        "for",
+        "while",
+        "require",
+        "revert",
+        "assert",
+        "emit",
+        "return",
+        "keccak256",
+        "sha256",
+        "abi",
+        "address",
+        "payable",
+        "uint",
+        "uint256",
+        "int256",
+        "bytes",
+        "bytes32",
+        "string",
+        "bool",
+    }
+)
+_LOOP_RE = re.compile(r"\b(?:for|while)\s*\(")
 
 _ANY_FN_RE = re.compile(r"\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 _EXPECT_REVERT_RE = re.compile(
@@ -93,8 +136,23 @@ def _strip_comments(source: str) -> str:
     return _COMMENT_LINE_RE.sub("", without_block)
 
 
+def _extract_brace_body(clean_source: str, brace_start: int) -> str | None:
+    depth = 0
+    pos = brace_start
+    while pos < len(clean_source):
+        ch = clean_source[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return clean_source[brace_start + 1 : pos]
+        pos += 1
+    return None
+
+
 def _extract_functions(clean_source: str) -> list[tuple[str, str]]:
-    """Extract `(function_name, body)` pairs for all Solidity functions."""
+    """Extract `(function_name, body)` pairs for all named Solidity functions."""
     results: list[tuple[str, str]] = []
     for match in _ANY_FN_RE.finditer(clean_source):
         fn_name = match.group(1)
@@ -102,19 +160,124 @@ def _extract_functions(clean_source: str) -> list[tuple[str, str]]:
         semi_pos = clean_source.find(";", match.end())
         if brace_start == -1 or (semi_pos != -1 and semi_pos < brace_start):
             continue
-        depth = 0
-        pos = brace_start
-        while pos < len(clean_source):
-            ch = clean_source[pos]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    results.append((fn_name, clean_source[brace_start + 1 : pos]))
-                    break
-            pos += 1
+        body = _extract_brace_body(clean_source, brace_start)
+        if body is not None:
+            results.append((fn_name, body))
     return results
+
+
+def _extract_callbacks(
+    clean_source: str,
+    all_fns: list[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Extract reentrancy callbacks (`receive`, `fallback`, `function()`, token/flash hooks)."""
+    callbacks: list[tuple[str, str]] = []
+    for match in _CALLBACK_KEYWORD_RE.finditer(clean_source):
+        cb_name = match.group(1) or "fallback()"
+        brace_start = match.end() - 1
+        body = _extract_brace_body(clean_source, brace_start)
+        if body is not None:
+            callbacks.append((cb_name, body))
+    for fn_name, body in all_fns:
+        if fn_name == "setUp" or fn_name.startswith("test"):
+            continue
+        if _NAMED_CALLBACK_RE.search(fn_name):
+            callbacks.append((fn_name, body))
+    return callbacks
+
+
+def _split_top_level_args(args_text: str) -> list[str]:
+    """Split comma-separated Solidity call arguments at paren/bracket nesting depth 0."""
+    parts: list[str] = []
+    current: list[str] = []
+    depth = 0
+    in_str: str | None = None
+    escaped = False
+    for ch in args_text:
+        if in_str is not None:
+            current.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_str:
+                in_str = None
+            continue
+        if ch in {'"', "'"}:
+            in_str = ch
+            current.append(ch)
+        elif ch in "([{":
+            depth += 1
+            current.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            current.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(current).strip())
+            current = []
+        else:
+            current.append(ch)
+    tail = "".join(current).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _is_tautological_assertion(fn_name: str, args_text: str) -> bool:
+    if _TRIVIAL_ASSERT_RE.match(args_text):
+        return True
+    parts = _split_top_level_args(args_text)
+    if fn_name in {"assertEq", "assertGe", "assertLe"} and len(parts) >= 2:
+        lhs = re.sub(r"\s+", "", parts[0])
+        rhs = re.sub(r"\s+", "", parts[1])
+        if lhs and lhs == rhs:
+            return True
+    if fn_name in {"assertTrue", "assert", "require"} and parts:
+        eq_parts = parts[0].split("==")
+        if len(eq_parts) == 2:
+            lhs = re.sub(r"\s+", "", eq_parts[0])
+            rhs = re.sub(r"\s+", "", eq_parts[1])
+            if lhs and lhs == rhs:
+                return True
+    return False
+
+
+def _collect_state_derived_vars(
+    code: str,
+    target_ids: set[str],
+    non_vm_call_re: re.Pattern[str],
+) -> set[str]:
+    """Find local/state variables assigned from balances, target getters, or contract calls."""
+    assignments: list[tuple[str, str]] = []
+    for m in _ASSIGN_RE.finditer(code):
+        var_name = m.group(1)
+        rhs = m.group(2).strip()
+        if var_name not in _SOLIDITY_KEYWORDS:
+            assignments.append((var_name, rhs))
+
+    derived: set[str] = set()
+    for _ in range(3):
+        changed = False
+        for var_name, rhs in assignments:
+            if var_name in derived:
+                continue
+            has_direct_source = (
+                ".balance" in rhs
+                or "balanceOf(" in rhs
+                or "vm.load(" in rhs
+                or any(re.search(rf"\b{re.escape(ident)}\b", rhs) for ident in target_ids)
+                or any(
+                    m.group(1) not in {"vm", "console", "console2"}
+                    for m in non_vm_call_re.finditer(rhs)
+                )
+            )
+            has_propagated = any(re.search(rf"\b{re.escape(v)}\b", rhs) for v in derived)
+            if has_direct_source or has_propagated:
+                derived.add(var_name)
+                changed = True
+        if not changed:
+            break
+    return derived
 
 
 def _is_privileged_prank_arg(arg_raw: str) -> bool:
@@ -161,17 +324,22 @@ def lint_poc_source(
     target_contract: str | None = None,
     allow_privileged_prank: bool = False,
     verify_guard: bool = False,
+    vulnerability_type: str | None = None,
 ) -> PocLintResult:
-    """Lint Solidity PoC test code against ADR D3 honesty and safety rules.
+    """Lint Solidity verification test code against ADR D3 honesty and safety rules.
 
-    When `verify_guard=False` (default exploit verification), rejects inverted/defensive tests
-    that use `vm.expectRevert(...)` or defensive naming (`test_*Cannot*`, `test_*Rejected*`, etc.)
+    When `verify_guard=False` (default vulnerability reproduction), rejects inverted/defensive
+    tests that use `vm.expectRevert(...)` or defensive naming (`test_*Cannot*`, `test_*Rejected*`)
     to prove a guard blocks the call, preventing false-positive L3 CONFIRMED verdicts.
     When `verify_guard=True`, validates that the test honestly proves a guard revert (requires
     `vm.expectRevert` and still enforces forbidden cheatcodes and target-contract calls).
+    When `vulnerability_type` is supplied in reproduction mode, applies lightweight structural
+    checks per vulnerability class (e.g., callback presence for `REENTRANCY`, multi-call replay
+    for `SIGNATURE_REPLAY`, and automatic DoS revert recognition for `DENIAL_OF_SERVICE`).
     """
     violations: list[PocLintViolation] = []
     clean = _strip_comments(source)
+    vuln_type = vulnerability_type.strip().upper() if vulnerability_type else None
 
     # 1. Forbidden cheatcodes anywhere in the PoC file
     for rule, pattern in _FORBIDDEN_CHEATCODES:
@@ -208,7 +376,7 @@ def lint_poc_source(
                         rule="FORBIDDEN_PRIVILEGED_PRANK",
                         message=(
                             f"Privileged role impersonation '{prank_match.group(0)}' "
-                            "is forbidden inside exploit tests and helpers"
+                            "is forbidden inside verification tests and helpers"
                         ),
                     )
                 )
@@ -264,7 +432,7 @@ def lint_poc_source(
     defensive_names = [name for name, _ in test_bodies if _DEFENSIVE_TEST_NAME_RE.search(name)]
 
     def _is_legitimate_dos_revert(fn_name: str, body: str) -> bool:
-        if not _DOS_EXPLOIT_NAME_RE.search(fn_name):
+        if vuln_type != "DENIAL_OF_SERVICE" and not _DOS_EXPLOIT_NAME_RE.search(fn_name):
             return False
         rev_match = _EXPECT_REVERT_RE.search(body)
         if rev_match is None:
@@ -291,7 +459,7 @@ def lint_poc_source(
                     rule="MISSING_GUARD_REVERT_CHECK",
                     message=(
                         "Guard verification mode (`verify_guard=true`) requires "
-                        "`vm.expectRevert(...)` proving the target guard blocks the attack"
+                        "`vm.expectRevert(...)` proving the target guard blocks the call"
                     ),
                 )
             )
@@ -308,18 +476,64 @@ def lint_poc_source(
             PocLintViolation(
                 rule="INVERTED_DEFENSIVE_TEST",
                 message=(
-                    "PoC appears to be an inverted/defensive guard test ("
+                    "Verification test appears to be an inverted/defensive guard test ("
                     + "; ".join(reasons)
-                    + ") rather than an exploit reproduction. An exploit PoC must prove "
-                    "the attack SUCCEEDS without `vm.expectRevert`. If a valid guard actually "
-                    "blocks the attack, re-run with `verify_guard=true` so VerdictEngine marks "
-                    "the hypothesis REJECTED instead of false-positive CONFIRMED."
+                    + ") rather than a vulnerability reproduction. A reproduction test must prove "
+                    "the condition SUCCEEDS without `vm.expectRevert` (for DoS, poison state first "
+                    "and name the test `test_dos_...`). If a valid guard actually blocks the "
+                    "condition, re-run with `verify_guard=true` so VerdictEngine marks the "
+                    "hypothesis REJECTED instead of false-positive CONFIRMED."
                 ),
             )
         )
 
-    # 6. Require meaningful assertions referencing target state or balance
-    asserts = list(_ASSERT_RE.finditer(combined_test_code))
+    # 6. Vulnerability-class structural checks (reproduction mode only)
+    if not verify_guard and vuln_type is not None:
+        if vuln_type == "REENTRANCY":
+            callbacks = _extract_callbacks(clean, all_fns)
+            has_active_reentry_cb = False
+            for _, cb_body in callbacks:
+                has_external_cb_call = any(
+                    m.group(1) not in {"vm", "console", "console2"}
+                    for m in non_vm_call_re.finditer(cb_body)
+                )
+                has_internal_cb_call = any(
+                    m.group(1) not in _SOLIDITY_KEYWORDS
+                    for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", cb_body)
+                )
+                if has_external_cb_call or has_internal_cb_call:
+                    has_active_reentry_cb = True
+                    break
+            if not has_active_reentry_cb:
+                violations.append(
+                    PocLintViolation(
+                        rule="MISSING_REENTRANCY_CALLBACK",
+                        message=(
+                            "A REENTRANCY reproduction test must define a callback hook "
+                            "(`receive()`, `fallback()`, token or flash-loan callback) that "
+                            "re-invokes the target contract before state updates settle."
+                        ),
+                    )
+                )
+        elif vuln_type == "SIGNATURE_REPLAY":
+            non_vm_calls_all = [
+                m.group(0)
+                for m in non_vm_call_re.finditer(non_setup_code)
+                if m.group(1) not in {"vm", "console", "console2"}
+            ]
+            if len(non_vm_calls_all) < 2 and not _LOOP_RE.search(non_setup_code):
+                violations.append(
+                    PocLintViolation(
+                        rule="MISSING_REPLAY_EXECUTION",
+                        message=(
+                            "A SIGNATURE_REPLAY reproduction test must execute the signed "
+                            "action at least twice (or in a loop) to demonstrate replay."
+                        ),
+                    )
+                )
+
+    # 7. Require meaningful assertions referencing target state, balances, or state-derived vars
+    asserts = list(_ASSERT_CALL_RE.finditer(combined_test_code))
     if not asserts and not (verify_guard and has_expect_revert):
         violations.append(
             PocLintViolation(
@@ -330,17 +544,26 @@ def lint_poc_source(
             )
         )
     elif asserts:
+        state_derived_vars = _collect_state_derived_vars(clean, target_ids, non_vm_call_re)
         meaningful_assert = False
         for a in asserts:
-            args_text = a.group(1).strip()
-            if _TRIVIAL_ASSERT_RE.match(args_text):
+            fn_name = a.group(1)
+            args_text = a.group(2).strip()
+            if _is_tautological_assertion(fn_name, args_text):
                 continue
+            has_non_vm_method_call = any(
+                m.group(1) not in {"vm", "console", "console2"}
+                for m in non_vm_call_re.finditer(args_text)
+            )
             references_state_or_balance = (
                 ".balance" in args_text
                 or "balanceOf(" in args_text
+                or "vm.load(" in args_text
                 or any(re.search(rf"\b{re.escape(ident)}\b", args_text) for ident in target_ids)
-                or re.search(r"\b[A-Za-z_][A-Za-z0-9_]*\s*\(", args_text) is not None
-                or re.search(r"\b[a-z_][A-Za-z0-9_]*\b", args_text) is not None
+                or has_non_vm_method_call
+                or any(
+                    re.search(rf"\b{re.escape(var)}\b", args_text) for var in state_derived_vars
+                )
             )
             if references_state_or_balance:
                 meaningful_assert = True
@@ -351,8 +574,8 @@ def lint_poc_source(
                 PocLintViolation(
                     rule="TRIVIAL_ASSERTION",
                     message=(
-                        "PoC assertions must check target contract state or balances, "
-                        "not tautologies"
+                        "PoC assertions must check target contract state, balances, or "
+                        "state-derived variables, not tautologies or unrelated constants"
                     ),
                 )
             )

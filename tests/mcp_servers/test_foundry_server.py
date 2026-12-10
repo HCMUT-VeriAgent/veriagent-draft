@@ -255,3 +255,42 @@ async def test_run_test_rejects_zero_matched_tests_as_error(
     assert res.structured_content["passed"] is False
     assert res.structured_content["exploit_reproduced"] is False
     assert "test_Exploit_Reentrancy" in res.structured_content["available_tests"]
+
+
+async def test_run_test_enforces_vulnerability_type_poc_lint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VERIAGENT_WORKSPACE_ROOT", str(tmp_path))
+
+    called = False
+
+    async def fail_if_called(*args: Any, **kwargs: Any) -> tuple[int, str, str, bool]:
+        nonlocal called
+        called = True
+        return (0, "{}", "", False)
+
+    monkeypatch.setattr(foundry_server, "_exec_forge", fail_if_called)
+
+    no_callback_code = """
+    pragma solidity ^0.8.20;
+    contract PoC_HYP_77 {
+        Vault vault;
+        function test_ReentrancyWithoutCallback() public {
+            vault.withdraw(1 ether);
+            assertEq(address(vault).balance, 0);
+        }
+    }
+    """
+    res = await foundry_server.run_test(
+        project_root=str(tmp_path),
+        hypothesis_id="HYP-77",
+        test_contract_code=no_callback_code,
+        target_contract="Vault",
+        vulnerability_type="REENTRANCY",
+    )
+    assert called is False
+    assert res.is_error is True
+    assert res.structured_content is not None
+    assert res.structured_content["error_code"] == "POC_LINT_FAILED"
+    assert "MISSING_REENTRANCY_CALLBACK" in res.structured_content["message"]
