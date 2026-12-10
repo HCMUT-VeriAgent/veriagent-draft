@@ -1,6 +1,6 @@
 # VeriAgent runtime, isolated workspaces & local smoke artifacts
 .veriagent/
-memory/
+# memory/
 
 # Environment & secrets
 .env
